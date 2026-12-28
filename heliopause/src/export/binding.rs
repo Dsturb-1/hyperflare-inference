@@ -1695,11 +1695,53 @@ pub(crate) fn serving_metadata(
         ));
     }
     helios_core::runtime_core::validate_eos_token_ids(&frontend.eos_token_ids, zero_kv)?;
-    let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
+    if let Some(decision) = frontend.decision.as_ref() {
+        let vocab = contract
+            .model_contract
+            .as_ref()
+            .map_or(0u64, |c| c.vocabulary);
+        let input_vocab = contract.model_contract.as_ref().map_or(0u64, |c| {
+            if c.input_vocabulary > 0 {
+                c.input_vocabulary
+            } else {
+                c.vocabulary
+            }
+        });
+        let has_image_tokens = contract
+            .model_contract
+            .as_ref()
+            .and_then(|c| c.frontend.as_ref())
+            .is_some_and(|f| f.image_tokens.is_some());
+        let position_dimensions = contract
+            .model_contract
+            .as_ref()
+            .and_then(|c| c.frontend.as_ref())
+            .map_or(0, |f| f.position_dimensions);
+        helios_core::runtime_core::validate_decision_settings(
+            decision.max_slots,
+            &decision.slot_token_ids,
+            decision.prefix_boundary_token_id,
+            zero_kv,
+            vocab,
+            input_vocab,
+            has_image_tokens,
+            position_dimensions,
+        )
+        .map_err(|error| super::invalid(error.to_string()))?;
+    }
+    let mut expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]
     } else {
         vec!["tokenizer"]
     };
+    if frontend
+        .decision
+        .as_ref()
+        .is_some_and(|decision| decision.has_template)
+    {
+        expected.push("decision_template");
+        expected.sort();
+    }
     let assets = assets
         .as_object()
         .ok_or_else(|| super::invalid("serving assets must be an object"))?;

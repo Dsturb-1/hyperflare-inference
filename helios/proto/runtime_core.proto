@@ -719,6 +719,21 @@ message FrontendSettings {
   PromptEncoder prompt_encoder = 5;
   optional uint32 image_placeholder_token_id = 6;
   VideoInputSettings video = 7;
+  DecisionSettings decision = 8;
+}
+message DecisionSettings {
+  // True when the core bundles the optional "decision_template" frontend Jinja asset.
+  bool has_template = 1;
+  // Maximum number of decision option slots supported by the model.
+  uint32 max_slots = 2;
+  // Ordered single-token vocabulary IDs for decision slots 0..N.
+  // For binary `noul` questions, slot 0 is the affirmative ("yes"/true) slot and slot 1
+  // is the negative ("no"/false) slot in the rendered prompt; Helios maps returned
+  // probabilities back to `[p_false, p_true]`.
+  repeated uint32 slot_token_ids = 3;
+  // Optional control token ID marking the prefix/suffix boundary when no decision template
+  // `{% mark %}` boundary is declared.
+  optional uint32 prefix_boundary_token_id = 4;
 }
 enum VideoFramingKind {
   VIDEO_FRAMING_UNSPECIFIED = 0;

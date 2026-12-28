@@ -83,7 +83,19 @@ impl CompiledTemplate {
         hints: &[(usize, usize)],
         defaults: &[&str],
     ) -> Result<RenderedTemplate> {
-        vm::render(self, context, hints, defaults)
+        vm::render(self, context, hints, defaults, &[])
+    }
+
+    /// Like `render_with_defaults`, also treating nested object properties whose keys are listed
+    /// in `constant_keys` as trusted template text while keeping sibling properties ordinary.
+    pub fn render_with_trusted_keys(
+        &self,
+        context: &Map<String, Json>,
+        hints: &[(usize, usize)],
+        defaults: &[&str],
+        constant_keys: &[&str],
+    ) -> Result<RenderedTemplate> {
+        vm::render(self, context, hints, defaults, constant_keys)
     }
 
     pub fn annotation_spans(&self) -> &[std::ops::Range<usize>] {

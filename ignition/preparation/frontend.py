@@ -4,7 +4,7 @@
 
 """Extract and validate the structural frontend fields consumed by Helios."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -359,12 +359,13 @@ def _native_image_placeholder(snapshot, model, encoder):
 
 
 def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
-                    chat_template=None, overlay=None) -> dict[str, dict[str, str]]:
+                    chat_template=None, decision_template=None, overlay=None) -> dict[str, dict[str, str]]:
     """Collect verified frontend assets matching the prompt encoder.
 
     ``PROMPT_JINJA`` requires both ``tokenizer.json`` and a chat template (from
     ``chat_template`` or ``chat_template.jinja``). ``PROMPT_RAW_TEXT`` and native
     encoders require only ``tokenizer.json`` and reject chat template assets.
+    When ``decision_template`` is provided, it is bundled under ``"decision_template"``.
     """
     encoder = _resolve_prompt_encoder(prompt_encoder)
     if overlay is not None:
@@ -387,6 +388,13 @@ def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEnc
             raise TypeError("chat_template must be a path, asset mapping, or None")
     elif chat_template is not None:
         raise ValueError(f"prompt_encoder {encoder.name} does not accept a chat_template asset")
+    if decision_template is not None:
+        if isinstance(decision_template, (str, Path)):
+            assets["decision_template"] = verified_file_asset(decision_template)
+        elif isinstance(decision_template, Mapping):
+            assets["decision_template"] = dict(decision_template)
+        else:
+            raise TypeError("decision_template must be a path, asset mapping, or None")
     return assets
 
 
@@ -524,8 +532,54 @@ def video_settings(
     }
 
 
+def decision_settings(
+    *,
+    has_template: bool,
+    max_slots: int,
+    slot_token_ids: Sequence[int],
+    vocabulary: int,
+    input_vocabulary: int | None = None,
+    prefix_boundary_token_id: int | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize a recipe-declared `FrontendSettings.decision` payload.
+
+    Authoritative export and startup validation lives in
+    `helios_core::runtime_core::validate_decision_settings`, which also enforces
+    zero-KV, `image_tokens`, 3D-position, and `logprob_token_id_capacity` invariants.
+    """
+    if type(has_template) is not bool:
+        raise TypeError("decision has_template must be a bool")
+    max_slots = _validate_positive_int(max_slots, "max_slots")
+    vocab = _validate_positive_int(vocabulary, "vocabulary")
+    in_vocab = vocab if input_vocabulary is None else _validate_positive_int(input_vocabulary, "input_vocabulary")
+    ids: list[int] = []
+    seen: set[int] = set()
+    for raw_id in slot_token_ids:
+        if type(raw_id) is not int or raw_id < 0 or raw_id >= vocab:
+            raise ValueError(f"decision slot_token_id out of vocabulary [0, {vocab}): {raw_id!r}")
+        if raw_id in seen:
+            raise ValueError(f"decision slot_token_ids contains duplicate token ID {raw_id}")
+        seen.add(raw_id)
+        ids.append(raw_id)
+    if not ids or len(ids) > max_slots:
+        raise ValueError(f"decision slot_token_ids length must be in [1, {max_slots}], got {len(ids)}")
+    payload: dict[str, Any] = {
+        "has_template": has_template,
+        "max_slots": max_slots,
+        "slot_token_ids": ids,
+    }
+    if prefix_boundary_token_id is not None:
+        if type(prefix_boundary_token_id) is not int or prefix_boundary_token_id < 0 or prefix_boundary_token_id >= in_vocab:
+            raise ValueError(
+                f"decision prefix_boundary_token_id out of input vocabulary [0, {in_vocab}): {prefix_boundary_token_id!r}"
+            )
+        payload["prefix_boundary_token_id"] = prefix_boundary_token_id
+    return payload
+
+
 def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSpec | None = None,
                      video_spec: VideoInputSpec | Mapping[str, Any] | None = None,
+                     decision_spec: Mapping[str, Any] | None = None,
                      preprocessor=None, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
                      overlay=None, encode_only: bool | None = None):
     """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
@@ -592,4 +646,10 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
         if image_spec is None:
             raise ValueError("video_spec requires image_spec")
         result["video"] = video_settings(video_spec, processor_config=processor_config)
+    if decision_spec is not None:
+        if image_spec is not None:
+            raise ValueError("decision_spec is incompatible with image_spec")
+        if effective_encode_only:
+            raise ValueError("decision_spec is incompatible with encode_only cores")
+        result["decision"] = decision_settings(**decision_spec)
     return result

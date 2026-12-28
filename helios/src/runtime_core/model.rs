@@ -806,7 +806,10 @@ impl LoadCatalog {
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
-            if !matches!(asset.name.as_str(), "tokenizer" | "chat_template") {
+            if !matches!(
+                asset.name.as_str(),
+                "tokenizer" | "chat_template" | "decision_template"
+            ) {
                 return Err(invalid("unsupported runtime frontend asset"));
             }
             let span = asset

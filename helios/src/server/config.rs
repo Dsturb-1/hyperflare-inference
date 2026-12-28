@@ -56,15 +56,29 @@ fn load_frontend_inner(
         frontend_settings.prompt_encoder,
         crate::frontend::PromptEncoder::Jinja
     );
-    let expected = if jinja {
-        &["tokenizer", "chat_template"][..]
+    let has_decision_template = frontend_settings
+        .decision
+        .as_ref()
+        .is_some_and(|decision| decision.has_template);
+    let mut expected: Vec<&str> = if jinja {
+        vec!["tokenizer", "chat_template"]
     } else {
-        &["tokenizer"][..]
+        vec!["tokenizer"]
     };
+    if has_decision_template {
+        expected.push("decision_template");
+    }
     if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
-        return Err(
-            format!("runtime assets must contain exactly {}", expected.join(" and ")).into(),
-        );
+        let formatted = match expected.as_slice() {
+            [only] => (*only).to_string(),
+            [first, second] => format!("{first} and {second}"),
+            many => format!(
+                "{}, and {}",
+                many[..many.len() - 1].join(", "),
+                many[many.len() - 1]
+            ),
+        };
+        return Err(format!("runtime assets must contain exactly {formatted}").into());
     }
     let asset = |name: &str| -> Result<Asset> {
         let descriptor = assets
@@ -110,6 +124,11 @@ fn load_frontend_inner(
     } else {
         Frontend::load_with_settings_unmarked(assets, defaults, frontend_settings)?
     };
+    let frontend = if has_decision_template {
+        frontend.with_decision_template(asset("decision_template")?)?
+    } else {
+        frontend
+    };
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
     let frontend = frontend
         .with_controls(declared)
@@ -118,6 +137,57 @@ fn load_frontend_inner(
     frontend.prepare_token_bytes()?;
     let _ = frontend.reasoning_effort_vocabulary();
     Ok(frontend)
+}
+
+fn validate_decision_settings(
+    model: &ModelConfig,
+    decision: &crate::frontend::DecisionSettings,
+) -> Result<()> {
+    crate::runtime_core::validate_decision_settings(
+        decision.max_slots,
+        &decision.slot_token_ids,
+        decision.prefix_boundary_token_id,
+        model.contract.is_zero_kv(),
+        model.contract.vocabulary as u64,
+        model.contract.input_vocabulary as u64,
+        model.contract.frontend.image_tokens.is_some(),
+        model.contract.frontend.position_dimensions as u32,
+    )?;
+    if model.logprob_token_id_capacity == 0 {
+        return Err(
+            "decision settings require a model core with logprob_token_id_capacity > 0".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_decision_frontend_tokens(
+    frontend: &Frontend,
+    decision: &crate::frontend::DecisionSettings,
+) -> Result<()> {
+    for &id in &decision.slot_token_ids {
+        if frontend.tokenizer().id_to_token(id).is_none() {
+            return Err(format!(
+                "decision slot_token_id {id} does not map to a tokenizer token"
+            )
+            .into());
+        }
+    }
+    if let Some(boundary_id) = decision.prefix_boundary_token_id {
+        let is_added_non_whitespace = frontend
+            .tokenizer()
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .get(&boundary_id)
+            .is_some_and(|tok| !tok.content.trim().is_empty());
+        if !is_added_non_whitespace {
+            return Err(format!(
+                "decision prefix_boundary_token_id {boundary_id} must be a non-whitespace added tokenizer token"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Pre-load the tokenizer and chat template from prepared server config on a background CPU thread.
@@ -397,6 +467,9 @@ impl Bootstrap {
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
+        if let Some(decision) = frontend_settings.decision.as_ref() {
+            validate_decision_settings(&model, decision)?;
+        }
         if let Some(value) = object
             .get("core_parameter_defaults")
             .filter(|value| !value.is_null())
@@ -416,6 +489,9 @@ impl Bootstrap {
                 model.contract.has_text_output(),
             )?,
         };
+        if let Some(decision) = frontend.decision_settings() {
+            validate_decision_frontend_tokens(&frontend, decision)?;
+        }
         if frontend_settings
             .image
             .as_ref()
@@ -2976,5 +3052,176 @@ mod tests {
             .video_feature_token = None;
         assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
         assert_eq!(proc.cached_glm_markers(), Some(cached));
+    }
+
+    #[test]
+    fn validate_decision_settings_rejects_invalid_and_incompatible_cores() {
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.contract.frontend.position_dimensions = 0;
+        model.logprob_token_id_capacity = 128;
+        let valid = crate::frontend::DecisionSettings {
+            has_template: true,
+            max_slots: 256,
+            slot_token_ids: vec![1, 2, 3],
+            prefix_boundary_token_id: Some(4),
+        };
+        validate_decision_settings(&model, &valid).unwrap();
+
+        // Zero max_slots, empty/duplicate/OOV slot_token_ids, OOV prefix_boundary_token_id.
+        let mut bad = valid.clone();
+        bad.max_slots = 0;
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.slot_token_ids.clear();
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.slot_token_ids = vec![1, 1];
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.slot_token_ids = vec![model.contract.vocabulary as u32];
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.prefix_boundary_token_id = Some(model.contract.input_vocabulary as u32);
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        // Incompatible core contracts: logprob_token_id_capacity == 0, image_tokens, 3D positions.
+        let mut no_lp = model.clone();
+        no_lp.logprob_token_id_capacity = 0;
+        assert!(validate_decision_settings(&no_lp, &valid).is_err());
+
+        let mut with_img = model.clone();
+        with_img.contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+            feature_token: 10,
+            span: None,
+            video_feature_token: None,
+        });
+        assert!(validate_decision_settings(&with_img, &valid).is_err());
+
+        let mut pos3d = model.clone();
+        pos3d.contract.frontend.position_dimensions = 3;
+        assert!(validate_decision_settings(&pos3d, &valid).is_err());
+    }
+
+    #[test]
+    fn validate_decision_frontend_tokens_requires_added_non_whitespace_boundary() {
+        use sha2::{Digest, Sha256};
+        use tokenizers::models::bpe::{BPE, Vocab};
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let vocab: Vocab = [("A", 0u32), ("B", 1u32), ("base_sep", 2u32)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let mut tok = Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+        let _ = tok.add_special_tokens([
+            AddedToken::from("<bound>", true),
+            AddedToken::from("   ", true),
+        ]);
+        let bound_id = tok.token_to_id("<bound>").unwrap();
+        let ws_id = tok.token_to_id("   ").unwrap();
+        let base_id = tok.token_to_id("base_sep").unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "helios_decision_frontend_tokens_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let tok_bytes = tok.to_string(false).unwrap().into_bytes();
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let chat_path = dir.join("chat.jinja");
+        let chat_bytes = b"{%- mark -%}{{ messages[0].content }}";
+        std::fs::write(&chat_path, chat_bytes).unwrap();
+        let frontend = crate::frontend::Frontend::load(
+            crate::frontend::FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tok_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens: Default::default(),
+                chat_template: Some(crate::frontend::Asset {
+                    path: chat_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(chat_bytes)),
+                }),
+            },
+            serde_json::Map::new(),
+        )
+        .unwrap();
+
+        // Valid added non-whitespace boundary token passes.
+        validate_decision_frontend_tokens(
+            &frontend,
+            &crate::frontend::DecisionSettings {
+                has_template: false,
+                max_slots: 2,
+                slot_token_ids: vec![0, 1],
+                prefix_boundary_token_id: Some(bound_id),
+            },
+        )
+        .unwrap();
+
+        // Base-vocabulary (non-added) boundary token must fail closed.
+        assert!(
+            validate_decision_frontend_tokens(
+                &frontend,
+                &crate::frontend::DecisionSettings {
+                    has_template: false,
+                    max_slots: 2,
+                    slot_token_ids: vec![0, 1],
+                    prefix_boundary_token_id: Some(base_id),
+                },
+            )
+            .is_err()
+        );
+
+        // Whitespace-only added boundary token must fail closed.
+        assert!(
+            validate_decision_frontend_tokens(
+                &frontend,
+                &crate::frontend::DecisionSettings {
+                    has_template: false,
+                    max_slots: 2,
+                    slot_token_ids: vec![0, 1],
+                    prefix_boundary_token_id: Some(ws_id),
+                },
+            )
+            .is_err()
+        );
+
+        // Missing token ID (not in tokenizer) must fail closed for both boundary and slot tokens.
+        assert!(
+            validate_decision_frontend_tokens(
+                &frontend,
+                &crate::frontend::DecisionSettings {
+                    has_template: false,
+                    max_slots: 2,
+                    slot_token_ids: vec![0, 1],
+                    prefix_boundary_token_id: Some(999),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            validate_decision_frontend_tokens(
+                &frontend,
+                &crate::frontend::DecisionSettings {
+                    has_template: false,
+                    max_slots: 2,
+                    slot_token_ids: vec![0, 999],
+                    prefix_boundary_token_id: None,
+                },
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

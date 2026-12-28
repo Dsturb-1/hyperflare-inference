@@ -629,6 +629,12 @@ pub(super) fn frontend_json(
             "continue_final_message": b.continue_final_message,
             "minimum_messages": b.minimum_messages,
         })),
+        "decision": settings.decision.as_ref().map(|d| json!({
+            "has_template": d.has_template,
+            "max_slots": d.max_slots,
+            "slot_token_count": d.slot_token_ids.len(),
+            "prefix_boundary_token_id": d.prefix_boundary_token_id,
+        })),
     })
 }
 
@@ -1602,6 +1608,7 @@ mod tests {
             prompt_encoder: wire::PromptEncoder::DeepseekV41 as i32,
             image_placeholder_token_id: Some(7),
             video: None,
+            decision: None,
         };
         let disabled = wire::VisionCapacity {
             feature_slots: 0,
@@ -2239,5 +2246,24 @@ mod tests {
             ext_repos[0]["commit_sha"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn frontend_json_emits_decision_when_vision_is_disabled() {
+        let settings = wire::FrontendSettings {
+            decision: Some(wire::DecisionSettings {
+                has_template: true,
+                max_slots: 256,
+                slot_token_ids: vec![10, 11, 12],
+                prefix_boundary_token_id: Some(99),
+            }),
+            ..Default::default()
+        };
+        let fe = frontend_json(&settings, None);
+        assert_eq!(fe["decision"]["has_template"], true);
+        assert_eq!(fe["decision"]["max_slots"], 256);
+        assert_eq!(fe["decision"]["slot_token_count"], 3);
+        assert_eq!(fe["decision"]["prefix_boundary_token_id"], 99);
+        assert_eq!(vision_json(None, &settings, None), Value::Null);
     }
 }

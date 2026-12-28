@@ -102,6 +102,49 @@ pub const MAX_KERNEL_STACK_BYTES: u64 = stack_limit::MAX_STACK_LIMIT as u64;
 pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<()> {
     protobuf::validate_eos_token_ids(ids, allow_empty)
 }
+#[allow(clippy::too_many_arguments)]
+pub fn validate_decision_settings(
+    max_slots: u32,
+    slot_token_ids: &[u32],
+    prefix_boundary_token_id: Option<u32>,
+    zero_kv: bool,
+    vocabulary: u64,
+    input_vocabulary: u64,
+    has_image_tokens: bool,
+    position_dimensions: u32,
+) -> crate::Result<()> {
+    if zero_kv {
+        return Err("decision settings are only supported for autoregressive text cores".into());
+    }
+    if max_slots == 0 {
+        return Err("decision max_slots must be positive".into());
+    }
+    if slot_token_ids.is_empty() || slot_token_ids.len() > max_slots as usize {
+        return Err("decision slot_token_ids must be nonempty and within max_slots".into());
+    }
+    let mut seen = HashSet::with_capacity(slot_token_ids.len());
+    for &id in slot_token_ids {
+        if !seen.insert(id) {
+            return Err("decision slot_token_ids must be unique".into());
+        }
+        if vocabulary > 0 && u64::from(id) >= vocabulary {
+            return Err("decision slot_token_id exceeds model vocabulary".into());
+        }
+    }
+    if let Some(boundary_id) = prefix_boundary_token_id
+        && input_vocabulary > 0
+        && u64::from(boundary_id) >= input_vocabulary
+    {
+        return Err("decision prefix_boundary_token_id exceeds model input vocabulary".into());
+    }
+    if has_image_tokens {
+        return Err("decision settings are incompatible with image_tokens contracts".into());
+    }
+    if position_dimensions == 3 {
+        return Err("decision settings are incompatible with 3D position contracts".into());
+    }
+    Ok(())
+}
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;

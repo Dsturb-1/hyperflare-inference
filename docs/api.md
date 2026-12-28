@@ -1480,15 +1480,23 @@ a core whose manifest declares `logprob_token_ids` (non-zero
 `logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
 adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
 HTTP 400.
-Questions run sequentially after a shared state message (reusing prefix) with
-thinking disabled where supported, an `Answer:` cue, and verified single-token
-labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
-`logprob_token_ids`. PNG/JPEG image assets require
-`TypeSafe-Danger-Zone-Images: true`, a vision core, and
-base64 or uncompressed `multipart/form-data` (`request` JSON part first,
+On cores without core-declared `FrontendSettings.decision`, questions run
+sequentially after a shared state message (reusing prefix) with thinking
+disabled where supported, an `Answer:` cue, and verified single-token labels
+(`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token `logprob_token_ids`.
+Cores declaring `FrontendSettings.decision` (`has_template`, `max_slots`,
+`slot_token_ids`, and optional `prefix_boundary_token_id`) render questions
+through their bundled `decision_template` asset (`{% mark %}` prefix boundary,
+slot-0/1 binary `noul` readout, shared-prefix `prefill_anchor` warmup when GPU
+checkpoints are enabled, and single-pass dispatch when one 2-span question fits
+in `prefill_chunk_size`) over the same one-token `logprob_token_ids` path;
+template-driven decision cores are text-only and reject image assets. PNG/JPEG
+image assets require `TypeSafe-Danger-Zone-Images: true`, a vision core (without
+decision template), and base64 or uncompressed `multipart/form-data` (`request`
+JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
-`data_base64`; unused assets are rejected; compressed multipart returns
-415). Box, audio/video, and custom question types are unsupported.
+`data_base64`; unused assets are rejected; compressed multipart returns 415).
+Box, audio/video, and custom question types are unsupported.
 
 ## Decisions
 
@@ -1501,13 +1509,15 @@ non-user roles, or multipart). Choice/Score `confidence` is the winning label's
 full-vocabulary probability (uncalibrated). Usage sums logical prompt and
 generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
-text spelling control tokens tokenizes as ordinary text, and every label is
-verified against the rendered prompt suffix to encode as one additional
-non-special token. Decision scoring requires the same explicit-ID generation
-logprob capability as `POST /v1/systemone`: a core whose manifest declares
-`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
-exported text cores include by default. `--prompt-logprobs` is not required,
-and cores without `logprob_token_ids` return HTTP 400.
+text spelling control tokens tokenizes as ordinary text on both the legacy
+chat-template path and the core-declared `decision_template` path, and every
+label is verified against the rendered prompt suffix to encode as one additional
+non-special token (or mapped directly to `DecisionSettings.slot_token_ids` on
+template-driven decision cores). Decision scoring requires the same explicit-ID
+generation logprob capability as `POST /v1/systemone`: a core whose manifest
+declares `logprob_token_ids` (non-zero `logprob_token_id_capacity`), which
+standard exported text cores include by default. `--prompt-logprobs` is not
+required, and cores without `logprob_token_ids` return HTTP 400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 

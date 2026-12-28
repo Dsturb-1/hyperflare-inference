@@ -131,8 +131,9 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
     };
     let mut questions = Vec::new();
     for question in body.questions {
-        let (instructions, options) = match question {
+        let (kind, instructions, options) = match question {
             Decision::Predicate { instructions, .. } => (
+                QuestionKind::Noul,
                 instructions,
                 vec![
                     json!({"value":false,"description":null}),
@@ -160,7 +161,7 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                     .into_iter()
                     .map(|choice| json!({"value":choice.value,"description":choice.description}))
                     .collect();
-                (instructions, options)
+                (QuestionKind::Choice, instructions, options)
             }
             Decision::Score {
                 instructions,
@@ -171,6 +172,7 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                     return Err("score requires 2 through 10 levels".into());
                 }
                 (
+                    QuestionKind::Score,
                     instructions,
                     levels
                         .into_iter()
@@ -189,6 +191,7 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
             }
         };
         questions.push(Question {
+            kind,
             instructions: json!(instructions),
             options,
         });

@@ -271,6 +271,14 @@ pub(super) fn frontend_settings_for(
             "framing": video.framing,
         })
     });
+    let decision = value.decision.map(|d| {
+        serde_json::json!({
+            "has_template": d.has_template,
+            "max_slots": d.max_slots,
+            "slot_token_ids": d.slot_token_ids,
+            "prefix_boundary_token_id": d.prefix_boundary_token_id,
+        })
+    });
     let mut frontend = serde_json::json!({
         "tokenizer": tokenizer,
         "image": image,
@@ -281,6 +289,9 @@ pub(super) fn frontend_settings_for(
     });
     if let Some(video) = video {
         frontend["video"] = video;
+    }
+    if let Some(decision) = decision {
+        frontend["decision"] = decision;
     }
     Ok(frontend)
 }
@@ -1209,6 +1220,7 @@ mod tests {
             eos_token_ids: vec![17, 23],
             image: None,
             video: None,
+            decision: None,
         };
         let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
         let json = frontend_settings(decoded).unwrap();
@@ -1409,6 +1421,7 @@ mod tests {
                 profile: Some(wire::image_settings::Profile::Deepseek4(wire::Empty {})),
             }),
             video: None,
+            decision: None,
         };
         let json = frontend_settings(value).unwrap();
         assert_eq!(json["image"], serde_json::json!({"deepseek4": {}}));
@@ -3178,7 +3191,7 @@ mod payload_tests {
     #[test]
     fn video_input_settings_and_image_token_layout_preserve_legacy_compatibility() {
         use prost::Message as _;
-        // Legacy FrontendSettings without video field 7 decodes cleanly with None.
+        // Legacy FrontendSettings without video field 7 or decision field 8 decodes cleanly.
         let legacy = wire::FrontendSettings {
             tokenizer: Some(wire::TokenizerSettings::default()),
             image: Some(wire::ImageSettings {
@@ -3194,13 +3207,35 @@ mod payload_tests {
             }),
             eos_token_ids: vec![1],
             video: None,
+            decision: None,
             ..Default::default()
         };
         let legacy_decoded =
             wire::FrontendSettings::decode(legacy.encode_to_vec().as_slice()).unwrap();
         assert!(legacy_decoded.video.is_none());
+        assert!(legacy_decoded.decision.is_none());
         let legacy_json = frontend_settings(legacy_decoded).unwrap();
         assert!(legacy_json.get("video").is_none());
+        assert!(legacy_json.get("decision").is_none());
+
+        // Populated generic DecisionSettings round-trips through wire and frontend JSON.
+        let with_decision = wire::FrontendSettings {
+            decision: Some(wire::DecisionSettings {
+                has_template: true,
+                max_slots: 256,
+                slot_token_ids: vec![11, 12],
+                prefix_boundary_token_id: Some(99),
+            }),
+            ..legacy.clone()
+        };
+        let decision_decoded =
+            wire::FrontendSettings::decode(with_decision.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decision_decoded, with_decision);
+        let decision_json = frontend_settings(decision_decoded).unwrap();
+        assert_eq!(decision_json["decision"]["has_template"], true);
+        assert_eq!(decision_json["decision"]["max_slots"], 256);
+        assert_eq!(decision_json["decision"]["slot_token_ids"], serde_json::json!([11, 12]));
+        assert_eq!(decision_json["decision"]["prefix_boundary_token_id"], 99);
 
         // Populated generic VideoInputSettings round-trips through wire and frontend JSON.
         let populated = wire::FrontendSettings {
