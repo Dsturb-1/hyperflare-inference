@@ -4162,3 +4162,159 @@ fn mixed_prompt_conditioning_derives_audio_and_vision_bindings_from_contract() {
         ]
     );
 }
+
+#[test]
+fn prefill_span_bindings_pack_exact_offsets_and_reject_split_spans() {
+    let mut cfg = config();
+    for graph in &mut cfg.contract.graphs {
+        if graph.kind == GraphOperation::Prefill {
+            graph.inputs.push(testing::binding(
+                "prefill_span_left",
+                ValueSource::PrefillSpanLeft,
+                InputIndexing::PackedToken,
+                0,
+                0,
+            ));
+            graph.inputs.push(testing::binding(
+                "prefill_span_right",
+                ValueSource::PrefillSpanRight,
+                InputIndexing::PackedToken,
+                0,
+                0,
+            ));
+        }
+    }
+    let mut m = manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(
+            g.kind,
+            GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision
+        ) && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+    let names: std::collections::HashSet<_> = m.graphs.iter().map(|g| g.name.clone()).collect();
+    cfg.contract.graphs.retain(|g| names.contains(&g.graph));
+    catalog::validate(&cfg, &m).unwrap();
+
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut scheduler =
+        RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+    scheduler
+        .prefill_graphs(&[cfg.limits.prefill_chunk_size])
+        .unwrap();
+
+    let prompt: Vec<u32> = (10..26).collect();
+    let h = scheduler
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+
+    let make_admissions = |spans: Vec<std::ops::Range<usize>>| {
+        let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+        admissions[h.slot as usize] = Some(Admission {
+            handle: h,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            prompt: prompt.clone(),
+            data: PromptData {
+                positions: (0..prompt.len() as i64).map(|p| [p; 3]).collect(),
+                vision_token_indices: vec![-1; prompt.len()],
+                spans,
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+        });
+        admissions
+    };
+    let read_i64 = |uploads: &[crate::execution::Upload<'_>], name: &str| -> Vec<i64> {
+        let mut out = Vec::new();
+        for u in uploads.iter().filter(|u| u.buffer == name) {
+            out.extend(
+                u.bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap())),
+            );
+        }
+        out
+    };
+    let step_for = |start_position: u64, tokens: usize| crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Prefill,
+        batch_capacity: 1,
+        token_capacity: cfg.limits.prefill_chunk_size,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: h,
+            start_position,
+            tokens,
+        }],
+        requires_feedback: false,
+    };
+
+    // Exact-fit span [0..8) at chunk [0..8) packs exact left/right offsets.
+    let exact_adm = make_admissions(vec![0..8]);
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step_for(0, 8), &exact_adm).unwrap();
+    assert_eq!(read_i64(&inputs.uploads(), "prefill_span_left"), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(read_i64(&inputs.uploads(), "prefill_span_right"), vec![7, 6, 5, 4, 3, 2, 1, 0]);
+
+    // Adjacent spans [0..4) and [8..12) outside chunk [4..8) are ignored while interior [5..7)
+    // indexes relative to start=4.
+    let interior_adm = make_admissions(vec![0..4, 5..7, 8..12]);
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step_for(4, 4), &interior_adm).unwrap();
+    assert_eq!(read_i64(&inputs.uploads(), "prefill_span_left"), vec![0, 0, 1, 0]);
+    assert_eq!(read_i64(&inputs.uploads(), "prefill_span_right"), vec![0, 1, 0, 0]);
+
+    // Exact-fit non-zero-start span [4..8) at chunk [4..8) succeeds without false split error.
+    let exact_mid = make_admissions(vec![0..4, 4..8, 8..12]);
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step_for(4, 4), &exact_mid).unwrap();
+    assert_eq!(read_i64(&inputs.uploads(), "prefill_span_left"), vec![0, 1, 2, 3]);
+    assert_eq!(read_i64(&inputs.uploads(), "prefill_span_right"), vec![3, 2, 1, 0]);
+
+    // Left-straddling span [2..6) across chunk [4..8) must fail closed.
+    let left_split = make_admissions(vec![2..6]);
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &step_for(4, 4), &left_split).unwrap_err();
+    assert!(err.to_string().contains("splits an atomic prefill span"));
+
+    // Right-straddling span [6..10) across chunk [4..8) must fail closed.
+    let right_split = make_admissions(vec![6..10]);
+    let err =
+        pack_inputs(&mut inputs, &cfg, &scheduler, &step_for(4, 4), &right_split).unwrap_err();
+    assert!(err.to_string().contains("splits an atomic prefill span"));
+}
+
+#[test]
+fn prefill_span_bindings_reject_non_prefill_graphs() {
+    let mut cfg = config();
+    let decode = cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Decode)
+        .unwrap();
+    decode.inputs.push(testing::binding(
+        "prefill_span_right",
+        ValueSource::PrefillSpanRight,
+        InputIndexing::PackedToken,
+        0,
+        0,
+    ));
+    let m = manifest(&cfg);
+    assert!(Inputs::new(&cfg, &m).is_err());
+}

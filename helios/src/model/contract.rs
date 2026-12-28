@@ -63,7 +63,7 @@ contract_enum!(ValueSource {
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
     LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
-    SharedPrefixLength = 53, AdapterScale = 54,
+    SharedPrefixLength = 53, AdapterScale = 54, PrefillSpanLeft = 55, PrefillSpanRight = 56,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
