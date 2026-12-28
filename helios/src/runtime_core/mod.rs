@@ -103,6 +103,59 @@ pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<(
     protobuf::validate_eos_token_ids(ids, allow_empty)
 }
 #[allow(clippy::too_many_arguments)]
+fn check_decision_settings(
+    has_template: bool,
+    max_slots: u32,
+    slot_token_ids: &[u32],
+    prefix_boundary_token_id: Option<u32>,
+    zero_kv: bool,
+    vocabulary: u64,
+    input_vocabulary: u64,
+    has_image_tokens: bool,
+    position_dimensions: u32,
+    has_logprobs_output: bool,
+) -> std::result::Result<(), &'static str> {
+    if zero_kv {
+        return Err("decision settings are only supported for autoregressive text cores");
+    }
+    if !has_template {
+        return Err("decision settings require has_template = true");
+    }
+    if !has_logprobs_output {
+        return Err("decision settings require a model core with a LOGPROBS output");
+    }
+    if vocabulary == 0 || input_vocabulary == 0 {
+        return Err("decision settings require positive vocabulary and input_vocabulary");
+    }
+    if max_slots == 0 {
+        return Err("decision max_slots must be positive");
+    }
+    if slot_token_ids.is_empty() || slot_token_ids.len() > max_slots as usize {
+        return Err("decision slot_token_ids must be nonempty and within max_slots");
+    }
+    for (idx, &id) in slot_token_ids.iter().enumerate() {
+        if slot_token_ids[..idx].contains(&id) {
+            return Err("decision slot_token_ids must be unique");
+        }
+        if u64::from(id) >= vocabulary {
+            return Err("decision slot_token_id exceeds model vocabulary");
+        }
+    }
+    if let Some(boundary_id) = prefix_boundary_token_id {
+        if u64::from(boundary_id) >= input_vocabulary {
+            return Err("decision prefix_boundary_token_id exceeds model input vocabulary");
+        }
+    }
+    if has_image_tokens {
+        return Err("decision settings are incompatible with image_tokens contracts");
+    }
+    if position_dimensions == 3 {
+        return Err("decision settings are incompatible with 3D position contracts");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn validate_decision_settings(
     has_template: bool,
     max_slots: u32,
@@ -113,47 +166,116 @@ pub fn validate_decision_settings(
     input_vocabulary: u64,
     has_image_tokens: bool,
     position_dimensions: u32,
+    has_logprobs_output: bool,
 ) -> crate::Result<()> {
-    if zero_kv {
-        return Err("decision settings are only supported for autoregressive text cores".into());
-    }
-    if vocabulary == 0 || input_vocabulary == 0 {
-        return Err("decision settings require positive vocabulary and input_vocabulary".into());
-    }
-    if max_slots == 0 {
-        return Err("decision max_slots must be positive".into());
-    }
-    if slot_token_ids.is_empty() || slot_token_ids.len() > max_slots as usize {
-        return Err("decision slot_token_ids must be nonempty and within max_slots".into());
-    }
-    let mut seen = HashSet::with_capacity(slot_token_ids.len());
-    for &id in slot_token_ids {
-        if !seen.insert(id) {
-            return Err("decision slot_token_ids must be unique".into());
+    check_decision_settings(
+        has_template,
+        max_slots,
+        slot_token_ids,
+        prefix_boundary_token_id,
+        zero_kv,
+        vocabulary,
+        input_vocabulary,
+        has_image_tokens,
+        position_dimensions,
+        has_logprobs_output,
+    )
+    .map_err(Into::into)
+}
+
+#[cfg(kani)]
+mod decision_kani_proofs {
+    use super::{check_decision_settings, validate_decision_settings};
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn decision_settings_validation_enforces_contract_bounds() {
+        let has_template: bool = kani::any();
+        let max_slots: u32 = kani::any();
+        let slot_count: usize = kani::any();
+        kani::assume(slot_count <= 4);
+        let raw_slots: [u32; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let slot_token_ids = &raw_slots[..slot_count];
+        let prefix_boundary_token_id: Option<u32> = if kani::any() {
+            Some(kani::any())
+        } else {
+            None
+        };
+        let zero_kv: bool = kani::any();
+        let vocabulary: u64 = kani::any();
+        let input_vocabulary: u64 = kani::any();
+        let has_image_tokens: bool = kani::any();
+        let position_dimensions: u32 = kani::any();
+        let has_logprobs_output: bool = kani::any();
+
+        let mut unique_and_in_vocab = true;
+        let mut i = 0;
+        while i < slot_count {
+            if u64::from(slot_token_ids[i]) >= vocabulary {
+                unique_and_in_vocab = false;
+            }
+            let mut j = 0;
+            while j < i {
+                if slot_token_ids[j] == slot_token_ids[i] {
+                    unique_and_in_vocab = false;
+                }
+                j += 1;
+            }
+            i += 1;
         }
-        if u64::from(id) >= vocabulary {
-            return Err("decision slot_token_id exceeds model vocabulary".into());
-        }
+        let boundary_ok = match prefix_boundary_token_id {
+            Some(id) => u64::from(id) < input_vocabulary,
+            None => true,
+        };
+        let expected = !zero_kv
+            && has_template
+            && has_logprobs_output
+            && vocabulary > 0
+            && input_vocabulary > 0
+            && max_slots > 0
+            && slot_count > 0
+            && slot_count <= max_slots as usize
+            && unique_and_in_vocab
+            && boundary_ok
+            && !has_image_tokens
+            && position_dimensions != 3;
+
+        assert_eq!(
+            check_decision_settings(
+                has_template,
+                max_slots,
+                slot_token_ids,
+                prefix_boundary_token_id,
+                zero_kv,
+                vocabulary,
+                input_vocabulary,
+                has_image_tokens,
+                position_dimensions,
+                has_logprobs_output,
+            )
+            .is_ok(),
+            expected
+        );
     }
-    if let Some(boundary_id) = prefix_boundary_token_id {
-        if !has_template {
-            return Err(
-                "decision prefix_boundary_token_id requires has_template = true".into(),
-            );
-        }
-        if u64::from(boundary_id) >= input_vocabulary {
-            return Err(
-                "decision prefix_boundary_token_id exceeds model input vocabulary".into(),
-            );
-        }
+
+    #[kani::proof]
+    fn decision_settings_validation_accepts_reachable_valid_core() {
+        assert!(
+            validate_decision_settings(
+                true,
+                4,
+                &[10, 20],
+                Some(30),
+                false,
+                100,
+                100,
+                false,
+                0,
+                true,
+            )
+            .is_ok()
+        );
     }
-    if has_image_tokens {
-        return Err("decision settings are incompatible with image_tokens contracts".into());
-    }
-    if position_dimensions == 3 {
-        return Err("decision settings are incompatible with 3D position contracts".into());
-    }
-    Ok(())
 }
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));

@@ -1717,6 +1717,13 @@ pub(crate) fn serving_metadata(
             .as_ref()
             .and_then(|c| c.frontend.as_ref())
             .map_or(0, |f| f.position_dimensions);
+        let has_logprobs_output = contract.model_contract.as_ref().is_some_and(|c| {
+            c.graphs.iter().any(|g| {
+                g.outputs
+                    .iter()
+                    .any(|o| o.kind == super::wire::OutputKind::Logprobs as i32)
+            })
+        });
         helios_core::runtime_core::validate_decision_settings(
             decision.has_template,
             decision.max_slots,
@@ -1727,6 +1734,7 @@ pub(crate) fn serving_metadata(
             input_vocab,
             has_image_tokens,
             position_dimensions,
+            has_logprobs_output,
         )
         .map_err(|error| super::invalid(error.to_string()))?;
     }

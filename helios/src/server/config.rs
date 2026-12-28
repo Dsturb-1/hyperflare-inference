@@ -153,13 +153,8 @@ fn validate_decision_settings(
         model.contract.input_vocabulary as u64,
         model.contract.frontend.image_tokens.is_some(),
         model.contract.frontend.position_dimensions as u32,
-    )?;
-    if model.logprob_token_id_capacity == 0 {
-        return Err(
-            "decision settings require a model core with logprob_token_id_capacity > 0".into(),
-        );
-    }
-    Ok(())
+        model.logprob_token_id_capacity > 0,
+    )
 }
 
 fn validate_decision_frontend_tokens(
@@ -3090,9 +3085,10 @@ mod tests {
         bad.prefix_boundary_token_id = Some(model.contract.input_vocabulary as u32);
         assert!(validate_decision_settings(&model, &bad).is_err());
 
-        // prefix_boundary_token_id requires has_template = true.
+        // has_template = false must fail closed even without prefix_boundary_token_id.
         let mut bad = valid.clone();
         bad.has_template = false;
+        bad.prefix_boundary_token_id = None;
         assert!(validate_decision_settings(&model, &bad).is_err());
 
         // Zero vocabulary or input_vocabulary must fail closed.
@@ -3107,6 +3103,7 @@ mod tests {
                 128,
                 false,
                 0,
+                true,
             )
             .is_err()
         );
@@ -3121,6 +3118,7 @@ mod tests {
                 0,
                 false,
                 0,
+                true,
             )
             .is_err()
         );
@@ -3196,7 +3194,7 @@ mod tests {
         validate_decision_frontend_tokens(
             &frontend,
             &crate::frontend::DecisionSettings {
-                has_template: false,
+                has_template: true,
                 max_slots: 2,
                 slot_token_ids: vec![0, 1],
                 prefix_boundary_token_id: Some(bound_id),
@@ -3209,7 +3207,7 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: false,
+                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 1],
                     prefix_boundary_token_id: Some(base_id),
@@ -3223,7 +3221,7 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: false,
+                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 1],
                     prefix_boundary_token_id: Some(ws_id),
@@ -3237,7 +3235,7 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: false,
+                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 1],
                     prefix_boundary_token_id: Some(999),
@@ -3249,7 +3247,7 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: false,
+                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 999],
                     prefix_boundary_token_id: None,

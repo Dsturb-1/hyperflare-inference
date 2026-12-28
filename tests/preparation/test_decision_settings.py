@@ -42,7 +42,6 @@ def test_decision_settings_rejects_invalid_inputs():
             max_slots=4,
             slot_token_ids=[1],
             vocabulary=100,
-            prefix_boundary_token_id=10,
         )
     with pytest.raises(ValueError, match="prefix_boundary_token_id"):
         decision_settings(

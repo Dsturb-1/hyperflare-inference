@@ -549,6 +549,8 @@ def decision_settings(
     """
     if type(has_template) is not bool:
         raise TypeError("decision has_template must be a bool")
+    if not has_template:
+        raise ValueError("decision settings require has_template=True")
     max_slots = _validate_positive_int(max_slots, "max_slots")
     vocab = _validate_positive_int(vocabulary, "vocabulary")
     in_vocab = vocab if input_vocabulary is None else _validate_positive_int(input_vocabulary, "input_vocabulary")
@@ -569,8 +571,6 @@ def decision_settings(
         "slot_token_ids": ids,
     }
     if prefix_boundary_token_id is not None:
-        if not has_template:
-            raise ValueError("decision prefix_boundary_token_id requires has_template=True")
         if type(prefix_boundary_token_id) is not int or prefix_boundary_token_id < 0 or prefix_boundary_token_id >= in_vocab:
             raise ValueError(
                 f"decision prefix_boundary_token_id out of input vocabulary [0, {in_vocab}): {prefix_boundary_token_id!r}"

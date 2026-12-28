@@ -4597,8 +4597,32 @@ fn validate_prompt_enforces_conditioning_ordering_bounds_and_span_alignment() {
         )
         .is_err()
     );
-    // Vision cores accept valid ordered in-bounds conditioning without text spans, but still
-    // reject out-of-bounds or unordered events.
+    // spans_are_text = true with empty spans or image_tokens fails validate_prompt_data.
+    assert!(
+        crate::model::validate_prompt_data(
+            &cfg,
+            &tokens,
+            &make_prompt(vec![], vec![], true).data,
+        )
+        .is_err()
+    );
+    let mut img_cfg = cfg.clone();
+    img_cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 10,
+        span: None,
+        video_feature_token: None,
+    });
+    assert!(
+        crate::model::validate_prompt_data(
+            &img_cfg,
+            &tokens,
+            &make_prompt(vec![], vec![0..4], true).data,
+        )
+        .is_err()
+    );
+    // Vision cores accept valid ordered in-bounds conditioning without text spans, reject
+    // spans_are_text = true even without conditioning, and reject out-of-bounds or unordered
+    // events.
     cfg.contract.vision = VisionCapabilities {
         feature_slots: 4,
         features_per_request: 4,
@@ -4607,6 +4631,14 @@ fn validate_prompt_enforces_conditioning_ordering_bounds_and_span_alignment() {
         patch_capacities: vec![4],
         patch_features: 0,
     };
+    assert!(
+        crate::model::validate_prompt_data(
+            &cfg,
+            &tokens,
+            &make_prompt(vec![], vec![0..4], true).data,
+        )
+        .is_err()
+    );
     crate::model::admission::validate_prompt(
         &cfg,
         &make_prompt(vec![ev(0), ev(3)], vec![], false),

@@ -271,22 +271,25 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
             .conditioning
             .iter()
             .any(|event| !usize::try_from(event.position).is_ok_and(|pos| pos < prompt.tokens.len()))
-        || (!config.contract.vision.enabled()
-            && (!prompt.conditioned_inputs.is_empty()
-                || (!prompt.conditioning.is_empty()
-                    && (!prompt.data.spans_are_text
-                        || prompt.data.spans.is_empty()
-                        || prompt.conditioning.iter().any(|event| {
-                            prompt
-                                .data
-                                .spans
-                                .binary_search_by_key(&event.position, |span| span.start as u64)
-                                .is_err()
-                        })))))
+        || (!config.contract.vision.enabled() && !prompt.conditioned_inputs.is_empty())
     {
         return Err("prompt, output limit, or inputs violate the prepared model contract".into());
     }
     crate::model::validate_prompt_data(config, &prompt.tokens, &prompt.data)?;
+    if !config.contract.vision.enabled()
+        && !prompt.conditioning.is_empty()
+        && (!prompt.data.spans_are_text
+            || prompt.data.spans.is_empty()
+            || prompt.conditioning.iter().any(|event| {
+                prompt
+                    .data
+                    .spans
+                    .binary_search_by_key(&event.position, |span| span.start as u64)
+                    .is_err()
+            }))
+    {
+        return Err("prompt, output limit, or inputs violate the prepared model contract".into());
+    }
     crate::model::validate_conditioned_inputs(
         config,
         &prompt.tokens,

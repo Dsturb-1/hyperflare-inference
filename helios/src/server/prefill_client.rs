@@ -142,6 +142,7 @@ pub(crate) fn handoff_pipeline_budget(max_active: usize) -> usize {
 
 fn has_unsupported_media(prompt: &Prompt) -> bool {
     prompt.data.audio_reference.is_some()
+        || prompt.data.spans_are_text
         || prompt
             .conditioned_inputs
             .iter()
@@ -155,6 +156,7 @@ fn prompts_match_for_handoff(left: &Prompt, right: &Prompt) -> bool {
         || left.cache_write_policy != right.cache_write_policy
         || left.data.language_index != right.data.language_index
         || left.data.spans != right.data.spans
+        || left.data.spans_are_text != right.data.spans_are_text
         || left.data.positions != right.data.positions
         || left.data.vision_token_indices != right.data.vision_token_indices
         || left.message_boundaries != right.message_boundaries

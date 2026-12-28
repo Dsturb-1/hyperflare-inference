@@ -989,11 +989,28 @@ fn prepare_template_questions(
     if max_needed > config.logprob_token_id_capacity {
         return Err("question exceeds this core's requested-ID capacity".into());
     }
-    let mut slot_labels = Vec::with_capacity(max_needed);
+    // Validate cheap question invariants and slot vocabulary bounds before decoding tokenizer
+    // strings or allocating the shared prompt context.
+    for question in questions {
+        if question.kind == QuestionKind::Noul {
+            if question.options.len() != 2 {
+                return Err("noul question must define exactly 2 options".into());
+            }
+            if !question.options.iter().any(|opt| opt["value"] == Value::Bool(true)) {
+                return Err("noul question is missing its true option".into());
+            }
+            if !question.options.iter().any(|opt| opt["value"] == Value::Bool(false)) {
+                return Err("noul question is missing its false option".into());
+            }
+        }
+    }
     for &id in &decision.slot_token_ids[..max_needed] {
         if id as usize >= config.contract.vocabulary {
             return Err("core decision slot_token_id exceeds model vocabulary".into());
         }
+    }
+    let mut slot_labels = Vec::with_capacity(max_needed);
+    for &id in &decision.slot_token_ids[..max_needed] {
         slot_labels.push(state.frontend.decode(&[id], false)?);
     }
 

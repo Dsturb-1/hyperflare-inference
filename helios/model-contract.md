@@ -152,11 +152,14 @@ Prefill and mixed graphs (single-request or packed) may also bind generic
 `PREFILL_SPAN_RIGHT` (`ValueSource` 55), which pack per-token distances to the
 start and end of each enclosing atomic `PromptData::spans` range (`0` outside
 spans and on decode lanes in `MIXED` graphs) and fail closed if any scheduled
-prefill chunk splits an atomic span. Note that downstream consumers using
-`PromptData::spans` share the existing span vector with
-`PromptData::is_image_position` (which suppresses `SCORED_PREFILL` prompt
-logprobs inside spans) and with `image_tokens.span` validation on multimodal
-cores.
+prefill chunk splits an atomic span. Text-only callers that attach atomic spans
+for `PREFILL_SPAN_LEFT` / `PREFILL_SPAN_RIGHT` must set
+`PromptData::spans_are_text = true` (which excludes those spans from
+`PromptData::is_image_position` so `SCORED_PREFILL` prompt logprobs and
+`PromptTargetToken` still treat them as ordinary text, and is rejected on
+vision/multimodal cores or when `spans` is empty); multimodal cores leave
+`spans_are_text = false` so `PromptData::spans` continues to classify image
+envelope tokens and validate against `image_tokens.span`.
 
 ### Typed output bindings and capability derivation
 
