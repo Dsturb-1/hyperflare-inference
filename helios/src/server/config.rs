@@ -144,6 +144,7 @@ fn validate_decision_settings(
     decision: &crate::frontend::DecisionSettings,
 ) -> Result<()> {
     crate::runtime_core::validate_decision_settings(
+        decision.has_template,
         decision.max_slots,
         &decision.slot_token_ids,
         decision.prefix_boundary_token_id,
@@ -3089,6 +3090,41 @@ mod tests {
         bad.prefix_boundary_token_id = Some(model.contract.input_vocabulary as u32);
         assert!(validate_decision_settings(&model, &bad).is_err());
 
+        // prefix_boundary_token_id requires has_template = true.
+        let mut bad = valid.clone();
+        bad.has_template = false;
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        // Zero vocabulary or input_vocabulary must fail closed.
+        assert!(
+            crate::runtime_core::validate_decision_settings(
+                true,
+                256,
+                &[1, 2],
+                None,
+                false,
+                0,
+                128,
+                false,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::runtime_core::validate_decision_settings(
+                true,
+                256,
+                &[1, 2],
+                None,
+                false,
+                128,
+                0,
+                false,
+                0,
+            )
+            .is_err()
+        );
+
         // Incompatible core contracts: logprob_token_id_capacity == 0, image_tokens, 3D positions.
         let mut no_lp = model.clone();
         no_lp.logprob_token_id_capacity = 0;
@@ -3218,6 +3254,132 @@ mod tests {
                     slot_token_ids: vec![0, 999],
                     prefix_boundary_token_id: None,
                 },
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_frontend_with_decision_template_asset_round_trip() {
+        use sha2::{Digest, Sha256};
+        use tokenizers::models::bpe::{BPE, Vocab};
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let vocab: Vocab = [
+            ("<bos>", 0u32),
+            ("<turn|>", 1),
+            ("A", 2),
+            ("B", 3),
+            ("x", 4),
+            ("y", 5),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut tok = Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+        let _ = tok.add_special_tokens([
+            AddedToken::from("<bos>", true),
+            AddedToken::from("<turn|>", true),
+        ]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "helios_decision_asset_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let tok_bytes = tok.to_string(false).unwrap().into_bytes();
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let chat_path = dir.join("chat.jinja");
+        let chat_bytes = b"{%- mark -%}{{ messages[0].content }}";
+        std::fs::write(&chat_path, chat_bytes).unwrap();
+        let dec_path = dir.join("decision.jinja");
+        let dec_bytes = b"<bos>{{ state }}{% mark %}{{ instructions }}<turn|>";
+        std::fs::write(&dec_path, dec_bytes).unwrap();
+
+        let settings: crate::frontend::FrontendSettings = serde_json::from_value(serde_json::json!({
+            "tokenizer": {},
+            "eos_token_ids": [1],
+            "decision": {
+                "has_template": true,
+                "max_slots": 2,
+                "slot_token_ids": [2, 3]
+            }
+        }))
+        .unwrap();
+        let config_obj = serde_json::json!({
+            "assets": {
+                "tokenizer": {
+                    "path": tok_path.to_str().unwrap(),
+                    "sha256": format!("{:x}", Sha256::digest(&tok_bytes))
+                },
+                "chat_template": {
+                    "path": chat_path.to_str().unwrap(),
+                    "sha256": format!("{:x}", Sha256::digest(chat_bytes))
+                },
+                "decision_template": {
+                    "path": dec_path.to_str().unwrap(),
+                    "sha256": format!("{:x}", Sha256::digest(dec_bytes))
+                }
+            }
+        });
+        let contract_frontend = crate::model::contract::FrontendContract {
+            tools: None,
+            reasoning: None,
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: Vec::new(),
+            position_dimensions: 0,
+            assistant_marker: String::new(),
+            message_end_markers: Vec::new(),
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+            reasoning_effort: None,
+            encode: None,
+        };
+        let frontend = load_frontend_inner(
+            config_obj.as_object().unwrap(),
+            &settings,
+            &contract_frontend,
+            true,
+        )
+        .unwrap();
+        assert!(frontend.has_decision_template());
+        let decision = frontend.decision_settings().unwrap();
+        assert_eq!(decision.slot_token_ids, vec![2, 3]);
+        validate_decision_frontend_tokens(&frontend, decision).unwrap();
+
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("state".into(), serde_json::json!("x"));
+        ctx.insert("instructions".into(), serde_json::json!("y"));
+        let batch = frontend.render_decision_batch(&[ctx]).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].token_ids, vec![0, 4, 5, 1]);
+        assert_eq!(batch[0].prefix_boundary, Some(2));
+
+        // Missing decision_template asset when has_template = true must fail closed.
+        let bad_obj = serde_json::json!({
+            "assets": {
+                "tokenizer": {
+                    "path": tok_path.to_str().unwrap(),
+                    "sha256": format!("{:x}", Sha256::digest(&tok_bytes))
+                },
+                "chat_template": {
+                    "path": chat_path.to_str().unwrap(),
+                    "sha256": format!("{:x}", Sha256::digest(chat_bytes))
+                }
+            }
+        });
+        assert!(
+            load_frontend_inner(
+                bad_obj.as_object().unwrap(),
+                &settings,
+                &contract_frontend,
+                true,
             )
             .is_err()
         );

@@ -274,7 +274,8 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
         || (!config.contract.vision.enabled()
             && (!prompt.conditioned_inputs.is_empty()
                 || (!prompt.conditioning.is_empty()
-                    && (prompt.data.spans.is_empty()
+                    && (!prompt.data.spans_are_text
+                        || prompt.data.spans.is_empty()
                         || prompt.conditioning.iter().any(|event| {
                             prompt
                                 .data

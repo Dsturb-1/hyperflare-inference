@@ -328,6 +328,9 @@ pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
+    /// True when `spans` partition text tokens (for example PrefixLM decision spans)
+    /// rather than image placeholder spans.
+    pub spans_are_text: bool,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
 }
@@ -335,7 +338,7 @@ pub struct PromptData {
 impl PromptData {
     pub fn is_image_position(&self, position: usize) -> bool {
         self.vision_token_indices.get(position).is_some_and(|index| *index >= 0)
-            || self.spans.iter().any(|span| span.contains(&position))
+            || (!self.spans_are_text && self.spans.iter().any(|span| span.contains(&position)))
     }
 }
 

@@ -1718,6 +1718,7 @@ pub(crate) fn serving_metadata(
             .and_then(|c| c.frontend.as_ref())
             .map_or(0, |f| f.position_dimensions);
         helios_core::runtime_core::validate_decision_settings(
+            decision.has_template,
             decision.max_slots,
             &decision.slot_token_ids,
             decision.prefix_boundary_token_id,

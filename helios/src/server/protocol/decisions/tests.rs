@@ -836,12 +836,11 @@ fn partition_prefix_boundary_spans_fails_closed_on_zero_or_overflow() {
 
 #[test]
 fn single_pass_decision_uses_chunk_geometry_without_hardcoded_ceiling() {
-    assert!(should_use_single_pass_decision(1, 512, 4096, 2));
-    assert!(should_use_single_pass_decision(1, 4096, 4096, 2));
-    assert!(should_use_single_pass_decision(1, 8194, 131_072, 2));
-    assert!(!should_use_single_pass_decision(1, 4097, 4096, 2));
-    assert!(!should_use_single_pass_decision(2, 512, 4096, 2));
-    assert!(!should_use_single_pass_decision(1, 512, 4096, 1));
+    assert!(should_use_single_pass_decision(1, 512, 4096));
+    assert!(should_use_single_pass_decision(1, 4096, 4096));
+    assert!(should_use_single_pass_decision(1, 8194, 131_072));
+    assert!(!should_use_single_pass_decision(1, 4097, 4096));
+    assert!(!should_use_single_pass_decision(2, 512, 4096));
 }
 
 #[test]
@@ -1081,7 +1080,7 @@ fn decision_template_metaspace_prepend_falls_back_to_whole_text_tokenization() {
             slot_token_ids: vec![5, 6],
             prefix_boundary_token_id: None,
         },
-        "<bos>{{ state ~ ' ' }}{% mark %}{{ instructions }}<turn|>",
+        "<bos>{{ state }}{% mark %}{{ instructions }}<turn|>",
     )
     .unwrap();
 
@@ -1090,12 +1089,12 @@ fn decision_template_metaspace_prepend_falls_back_to_whole_text_tokenization() {
     ctx.insert("instructions".into(), json!("y"));
     let batch = frontend.render_decision_batch(&[ctx]).unwrap();
     let rendered = &batch[0];
-    assert_eq!(rendered.text, "<bos>x y<turn|>");
-    // Whole-text encoding: "<bos>x y<turn|>" must match direct tokenizer encoding without a
+    assert_eq!(rendered.text, "<bos>xy<turn|>");
+    // Whole-text encoding: "<bos>xy<turn|>" must match direct tokenizer encoding without a
     // spurious second leading metaspace at the `{% mark %}` split point.
     let whole = frontend.encode(&rendered.text, false).unwrap();
     assert_eq!(rendered.token_ids, whole);
-    assert!(rendered.prefix_boundary.is_some());
+    assert_eq!(rendered.prefix_boundary, Some(2));
 
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -1116,6 +1115,7 @@ fn shared_prefix_warmup_subtracts_cold_warmup_and_guards_prompt_data() {
                     Vec::new()
                 },
                 spans,
+                spans_are_text: true,
                 ..Default::default()
             },
             conditioned_inputs: Vec::new(),

@@ -874,9 +874,8 @@ fn should_use_single_pass_decision(
     question_count: usize,
     total_tokens: usize,
     prefill_chunk_size: usize,
-    span_count: usize,
 ) -> bool {
-    question_count == 1 && span_count == 2 && total_tokens <= prefill_chunk_size
+    question_count == 1 && total_tokens <= prefill_chunk_size
 }
 
 /// Compare cache identity bitwise, including signed zeros.
@@ -913,6 +912,7 @@ fn derive_shared_prefix_warmup(prompts: &[Prompt], snapshots: u32) -> Option<Pro
         };
         if !prompt.preserve_message_anchor
             || !prompt.conditioned_inputs.is_empty()
+            || !prompt.data.spans_are_text
             || !prompt.data.positions.is_empty()
             || !prompt.data.vision_token_indices.is_empty()
             || prompt.tokens.len() <= prefix_len
@@ -997,11 +997,17 @@ fn prepare_template_questions(
         slot_labels.push(state.frontend.decode(&[id], false)?);
     }
 
-    let mut state_text = Some(render_state_value(input, false));
-    let mut contexts = Vec::with_capacity(questions.len());
-    let mut requested_ids = Vec::with_capacity(questions.len());
-    let last_index = questions.len().saturating_sub(1);
-    for (q_idx, question) in questions.iter().enumerate() {
+    let core_parameters = config
+        .contract
+        .resolve_core_parameters(&Default::default())?;
+    let mut prompts: Vec<Prompt> = Vec::with_capacity(questions.len());
+    // Reuse a single template context map (holding `state` once) and prefix render/SHA-256
+    // caches across questions so large multi-question states are never cloned or retained N times.
+    let mut ctx = Map::new();
+    ctx.insert("state".into(), Value::String(render_state_value(input, false)));
+    let mut render_cache = crate::frontend::DecisionRenderCache::default();
+    let mut cached_prefix_hash: Option<(usize, usize, crate::cache::ConditioningEvent)> = None;
+    for question in questions {
         let n = question.options.len();
         let labels = &slot_labels[..n];
         let mut opts = Vec::with_capacity(n);
@@ -1072,13 +1078,6 @@ fn prepare_template_questions(
                 decision.slot_token_ids[..n].to_vec()
             }
         };
-        let state_for_ctx = if q_idx == last_index {
-            state_text.take().unwrap_or_default()
-        } else {
-            state_text.as_ref().cloned().unwrap_or_default()
-        };
-        let mut ctx = Map::new();
-        ctx.insert("state".into(), Value::String(state_for_ctx));
         ctx.insert(
             "question_type".into(),
             Value::String(question.kind.as_str().into()),
@@ -1094,19 +1093,10 @@ fn prepare_template_questions(
         );
         ctx.insert("label_list".into(), Value::String(labels.join(", ")));
         ctx.insert("option_count".into(), json!(n));
-        contexts.push(ctx);
-        requested_ids.push(ids);
-    }
 
-    let rendered_batch = state.frontend.render_decision_batch(&contexts)?;
-    let core_parameters = config
-        .contract
-        .resolve_core_parameters(&Default::default())?;
-    let mut prompts: Vec<Prompt> = Vec::with_capacity(rendered_batch.len());
-    // Cache prefix SHA-256 across questions sharing the same prefix tokens so multi-question
-    // batches over large states hash the shared prefix only once.
-    let mut cached_prefix_hash: Option<(usize, usize, crate::cache::ConditioningEvent)> = None;
-    for (rendered, ids) in rendered_batch.into_iter().zip(requested_ids) {
+        let rendered = state
+            .frontend
+            .render_decision_question(&ctx, &mut render_cache)?;
         let boundary_spans = match rendered.prefix_boundary {
             Some(boundary) => Some((
                 boundary,
@@ -1137,7 +1127,6 @@ fn prepare_template_questions(
                 questions.len(),
                 rendered.token_ids.len(),
                 config.limits.prefill_chunk_size,
-                spans.len(),
             );
             if !single_pass {
                 message_boundaries = spans
@@ -1158,6 +1147,7 @@ fn prepare_template_questions(
                 suffix_conditioning_event(&rendered.token_ids[boundary..], boundary, &spans);
             conditioning = vec![prefix_event, suffix_event];
             data.spans = spans;
+            data.spans_are_text = true;
         }
         let prompt = Prompt {
             tokens: rendered.token_ids,
@@ -1221,8 +1211,6 @@ fn prepare_questions(
     let candidates = candidates();
     let added_vocabulary = state.frontend.tokenizer().get_added_vocabulary();
     let mut prompts = Vec::new();
-    let mut cached_causal_prefix_hash: Option<(usize, usize, crate::cache::ConditioningEvent)> =
-        None;
     let mut used = HashSet::new();
     for question in questions {
         if question.options.len() > config.logprob_token_id_capacity {
@@ -1292,7 +1280,7 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let mut prepared = request::prepare_inference_cached(
+            let prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),
                 grammar,
@@ -1310,38 +1298,6 @@ fn prepare_questions(
                 return Err(
                     "decision scoring requires a nonthinking assistant generation prompt".into(),
                 );
-            }
-            if let Some(decision) = state.frontend.decision_settings()
-                && let Some(boundary_id) = decision.prefix_boundary_token_id
-            {
-                if !prepared.prompt.data.spans.is_empty() {
-                    return Err(
-                        "prefix-boundary decision spans conflict with existing atomic prompt spans"
-                            .into(),
-                    );
-                }
-                let spans = compute_prefix_boundary_spans(
-                    &prepared.prompt.tokens,
-                    boundary_id,
-                    config.limits.prefill_chunk_size,
-                )?;
-                let prefix_len = spans[0].end;
-                let prefix_event = cached_prefix_conditioning_event(
-                    &mut cached_causal_prefix_hash,
-                    &prompts,
-                    &prepared.prompt.tokens,
-                    prefix_len,
-                    &spans,
-                );
-                let suffix_event = suffix_conditioning_event(
-                    &prepared.prompt.tokens[prefix_len..],
-                    prefix_len,
-                    &spans,
-                );
-                prepared.prompt.conditioning = vec![prefix_event, suffix_event];
-                prepared.prompt.message_boundaries = vec![prefix_len];
-                prepared.prompt.preserve_message_anchor = true;
-                prepared.prompt.data.spans = spans;
             }
             crate::model::admission::validate_prompt(config, &prepared.prompt)?;
             prompts.push(prepared.prompt);

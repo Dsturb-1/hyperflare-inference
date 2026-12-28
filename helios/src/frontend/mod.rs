@@ -159,9 +159,17 @@ pub struct DecisionSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedDecision {
+    #[cfg(test)]
     pub text: String,
     pub token_ids: Vec<u32>,
     pub prefix_boundary: Option<usize>,
+}
+
+/// Reusable per-request cache for multi-question decision rendering.
+#[derive(Default)]
+pub(crate) struct DecisionRenderCache {
+    cached_prefix: Option<(String, Vec<std::ops::Range<usize>>, Vec<u32>, bool, bool)>,
+    scratch_offsets: Vec<(usize, usize)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2063,192 +2071,156 @@ impl Frontend {
         self.decision_template.is_some()
     }
 
-    /// Render and tokenize a batch of decision contexts with the bundled `"decision_template"`.
+    /// Render and tokenize one decision context with the bundled `"decision_template"`,
+    /// reusing the cached encoded prefix across questions in the same request.
     ///
     /// Note: `constant_keys = &["label"]` assumes callers pre-flatten untrusted user inputs
     /// (`state`, `instructions`, and option descriptions) to strings rather than passing raw
     /// untrusted JSON objects that could contain a `"label"` key.
-    pub fn render_decision_batch(
+    pub(crate) fn render_decision_question(
         &self,
-        contexts: &[Map<String, Json>],
-    ) -> Result<Vec<RenderedDecision>> {
+        context: &Map<String, Json>,
+        cache: &mut DecisionRenderCache,
+    ) -> Result<RenderedDecision> {
         let template = self.decision_template.as_ref().ok_or_else(|| {
             Error::frontend(FrontendError::Template(Failure::new(
                 "core does not declare a decision template",
             )))
         })?;
         let parallel_ok = tokenizer_is_parallel_eligible(&self.tokenizer, false);
-        let mut results = Vec::with_capacity(contexts.len());
-        let mut cached_prefix: Option<(String, Vec<std::ops::Range<usize>>, Vec<u32>, bool, bool)> =
-            None;
-        let mut scratch_offsets: Vec<(usize, usize)> = Vec::new();
-        for context in contexts {
-            let rendered = template
-                .render_with_trusted_keys(context, &[], &["labels", "label_list"], &["label"])
-                .map_err(|error| {
-                    Error::frontend(FrontendError::Template(Failure::caused_by(
-                        error.message.clone(),
-                        error,
-                    )))
-                })?;
-            let text = rendered.text;
-            let ordinary = rendered.ordinary;
-            let byte_marks: Vec<usize> = rendered
-                .marks
-                .into_iter()
-                .filter_map(|mark| match mark {
-                    jinja::Mark::Byte(byte) => Some(byte),
-                    _ => None,
-                })
-                .collect();
-            if byte_marks.len() > 1 {
+        let rendered = template
+            .render_with_trusted_keys(context, &[], &["labels", "label_list"], &["label"])
+            .map_err(|error| {
+                Error::frontend(FrontendError::Template(Failure::caused_by(
+                    error.message.clone(),
+                    error,
+                )))
+            })?;
+        let text = rendered.text;
+        let ordinary = rendered.ordinary;
+        let byte_marks: Vec<usize> = rendered
+            .marks
+            .into_iter()
+            .filter_map(|mark| match mark {
+                jinja::Mark::Byte(byte) => Some(byte),
+                _ => None,
+            })
+            .collect();
+        if byte_marks.len() > 1 {
+            return Err(Error::frontend(FrontendError::Template(Failure::new(
+                "decision template may declare at most one prefix-boundary mark",
+            ))));
+        }
+        let (token_ids, prefix_boundary) = if let Some(&mark_byte) = byte_marks.first() {
+            if mark_byte == 0 || mark_byte >= text.len() || !text.is_char_boundary(mark_byte) {
                 return Err(Error::frontend(FrontendError::Template(Failure::new(
-                    "decision template may declare at most one prefix-boundary mark",
+                    "decision template prefix-boundary mark must split nonempty prefix and suffix",
                 ))));
             }
-            let (token_ids, prefix_boundary) = if let Some(&mark_byte) = byte_marks.first() {
-                if mark_byte == 0 || mark_byte >= text.len() || !text.is_char_boundary(mark_byte) {
-                    return Err(Error::frontend(FrontendError::Template(Failure::new(
-                        "decision template prefix-boundary mark must split nonempty prefix and suffix",
-                    ))));
-                }
-                let ordinary_straddles_mark = ordinary
+            let ordinary_straddles_mark = ordinary
+                .iter()
+                .any(|range| range.start < mark_byte && range.end > mark_byte);
+            let split_ok = parallel_ok
+                && !ordinary_straddles_mark
+                && verify_split_boundary_detail(
+                    &self.tokenizer,
+                    &text,
+                    mark_byte,
+                    0,
+                    self.straddle_half,
+                )
+                .is_some();
+            let mut split_result: Option<(Vec<u32>, Option<usize>)> = None;
+            if split_ok {
+                let prefix_text = &text[..mark_byte];
+                let suffix_text = &text[mark_byte..];
+                let prefix_ordinary: Vec<std::ops::Range<usize>> = ordinary
                     .iter()
-                    .any(|range| range.start < mark_byte && range.end > mark_byte);
-                let split_ok = parallel_ok
-                    && !ordinary_straddles_mark
-                    && verify_split_boundary_detail(
-                        &self.tokenizer,
-                        &text,
-                        mark_byte,
-                        0,
-                        self.straddle_half,
-                    )
-                    .is_some();
-                let mut split_result: Option<(Vec<u32>, Option<usize>)> = None;
-                if split_ok {
-                    let prefix_text = &text[..mark_byte];
-                    let suffix_text = &text[mark_byte..];
-                    let prefix_ordinary: Vec<std::ops::Range<usize>> = ordinary
-                        .iter()
-                        .filter_map(|range| {
-                            let start = range.start.min(mark_byte);
-                            let end = range.end.min(mark_byte);
-                            (start < end).then_some(start..end)
-                        })
-                        .collect();
-                    let suffix_ordinary: Vec<std::ops::Range<usize>> = ordinary
-                        .iter()
-                        .filter_map(|range| {
-                            let start = range.start.max(mark_byte);
-                            let end = range.end.max(mark_byte);
-                            (start < end).then_some((start - mark_byte)..(end - mark_byte))
-                        })
-                        .collect();
-                    let needs_encode = !matches!(
-                        cached_prefix.as_ref(),
-                        Some((prev_text, prev_ord, _, _, _))
-                            if prev_text == prefix_text && prev_ord == &prefix_ordinary
-                    );
-                    if needs_encode {
-                        let (seg_ids, seg_offsets) = encode_with_budget(
-                            &self.tokenizer,
-                            prefix_text,
-                            false,
-                            &self.encode_threads,
-                        )?;
-                        let mut p_ids = Vec::with_capacity(seg_ids.len() + 16);
-                        scratch_offsets.clear();
-                        let mut p_cuts = Vec::new();
-                        let mut p_dirty = Vec::new();
-                        self.push_segment(
-                            prefix_text,
-                            &prefix_ordinary,
-                            &seg_ids,
-                            &seg_offsets,
-                            0,
-                            &mut p_ids,
-                            &mut scratch_offsets,
-                            Some(&mut p_cuts),
-                            Some(&mut p_dirty),
-                        )?;
-                        let prefix_ends_closing = p_cuts.last().is_some_and(|cut| {
-                            cut.byte_end == prefix_text.len() && cut.after_closing_token
-                        });
-                        let prefix_last_dirty =
-                            p_dirty.last().is_some_and(|range| range.end == p_ids.len());
-                        cached_prefix = Some((
-                            prefix_text.to_owned(),
-                            prefix_ordinary,
-                            p_ids,
-                            prefix_ends_closing,
-                            prefix_last_dirty,
-                        ));
-                    }
-                    let (_, _, prefix_tokens, prefix_ends_closing, prefix_last_dirty) =
-                        cached_prefix.as_ref().unwrap();
+                    .filter_map(|range| {
+                        let start = range.start.min(mark_byte);
+                        let end = range.end.min(mark_byte);
+                        (start < end).then_some(start..end)
+                    })
+                    .collect();
+                let suffix_ordinary: Vec<std::ops::Range<usize>> = ordinary
+                    .iter()
+                    .filter_map(|range| {
+                        let start = range.start.max(mark_byte);
+                        let end = range.end.max(mark_byte);
+                        (start < end).then_some((start - mark_byte)..(end - mark_byte))
+                    })
+                    .collect();
+                let needs_encode = !matches!(
+                    cache.cached_prefix.as_ref(),
+                    Some((prev_text, prev_ord, _, _, _))
+                        if prev_text == prefix_text && prev_ord == &prefix_ordinary
+                );
+                if needs_encode {
                     let (seg_ids, seg_offsets) = encode_with_budget(
                         &self.tokenizer,
-                        suffix_text,
+                        prefix_text,
                         false,
                         &self.encode_threads,
                     )?;
-                    let mut s_ids = Vec::with_capacity(seg_ids.len() + 16);
-                    scratch_offsets.clear();
-                    let suffix_first_dirty = self.push_segment(
-                        suffix_text,
-                        &suffix_ordinary,
-                        &seg_ids,
-                        &seg_offsets,
-                        0,
-                        &mut s_ids,
-                        &mut scratch_offsets,
-                        None,
-                        None,
-                    )?;
-                    if *prefix_ends_closing || (!*prefix_last_dirty && !suffix_first_dirty) {
-                        let prefix_len = prefix_tokens.len();
-                        let mut ids = Vec::with_capacity(prefix_len + s_ids.len());
-                        ids.extend_from_slice(prefix_tokens);
-                        ids.extend_from_slice(&s_ids);
-                        split_result = Some((ids, Some(prefix_len)));
-                    }
-                }
-                if let Some(res) = split_result {
-                    res
-                } else {
-                    let (seg_ids, seg_offsets) = encode_with_budget(
-                        &self.tokenizer,
-                        &text,
-                        false,
-                        &self.encode_threads,
-                    )?;
-                    let mut ids = Vec::with_capacity(seg_ids.len() + 16);
-                    let mut offsets = Vec::with_capacity(seg_offsets.len() + 16);
+                    let mut p_ids = Vec::with_capacity(seg_ids.len() + 16);
+                    cache.scratch_offsets.clear();
+                    let mut p_cuts = Vec::new();
+                    let mut p_dirty = Vec::new();
                     self.push_segment(
-                        &text,
-                        &ordinary,
+                        prefix_text,
+                        &prefix_ordinary,
                         &seg_ids,
                         &seg_offsets,
                         0,
-                        &mut ids,
-                        &mut offsets,
-                        None,
-                        None,
+                        &mut p_ids,
+                        &mut cache.scratch_offsets,
+                        Some(&mut p_cuts),
+                        Some(&mut p_dirty),
                     )?;
-                    let resolved = boundaries::token_ends(&[mark_byte], &[], &offsets, text.len())?;
-                    let Some(&boundary_tok) = resolved.first() else {
-                        return Err(Error::frontend(FrontendError::Template(Failure::new(
-                            "decision template prefix-boundary mark did not align to a clean token boundary",
-                        ))));
-                    };
-                    if resolved.len() != 1 || boundary_tok == 0 || boundary_tok >= ids.len() {
-                        return Err(Error::frontend(FrontendError::Template(Failure::new(
-                            "decision template prefix-boundary mark must split nonempty prefix and suffix tokens",
-                        ))));
-                    }
-                    (ids, Some(boundary_tok))
+                    let prefix_ends_closing = p_cuts.last().is_some_and(|cut| {
+                        cut.byte_end == prefix_text.len() && cut.after_closing_token
+                    });
+                    let prefix_last_dirty =
+                        p_dirty.last().is_some_and(|range| range.end == p_ids.len());
+                    cache.cached_prefix = Some((
+                        prefix_text.to_owned(),
+                        prefix_ordinary,
+                        p_ids,
+                        prefix_ends_closing,
+                        prefix_last_dirty,
+                    ));
                 }
+                let (_, _, prefix_tokens, prefix_ends_closing, prefix_last_dirty) =
+                    cache.cached_prefix.as_ref().unwrap();
+                let (seg_ids, seg_offsets) = encode_with_budget(
+                    &self.tokenizer,
+                    suffix_text,
+                    false,
+                    &self.encode_threads,
+                )?;
+                let mut s_ids = Vec::with_capacity(seg_ids.len() + 16);
+                cache.scratch_offsets.clear();
+                let suffix_first_dirty = self.push_segment(
+                    suffix_text,
+                    &suffix_ordinary,
+                    &seg_ids,
+                    &seg_offsets,
+                    0,
+                    &mut s_ids,
+                    &mut cache.scratch_offsets,
+                    None,
+                    None,
+                )?;
+                if *prefix_ends_closing || (!*prefix_last_dirty && !suffix_first_dirty) {
+                    let prefix_len = prefix_tokens.len();
+                    let mut ids = Vec::with_capacity(prefix_len + s_ids.len());
+                    ids.extend_from_slice(prefix_tokens);
+                    ids.extend_from_slice(&s_ids);
+                    split_result = Some((ids, Some(prefix_len)));
+                }
+            }
+            if let Some(res) = split_result {
+                res
             } else {
                 let (seg_ids, seg_offsets) = encode_with_budget(
                     &self.tokenizer,
@@ -2269,13 +2241,58 @@ impl Frontend {
                     None,
                     None,
                 )?;
-                (ids, None)
-            };
-            results.push(RenderedDecision {
-                text,
-                token_ids,
-                prefix_boundary,
-            });
+                let resolved = boundaries::token_ends(&[mark_byte], &[], &offsets, text.len())?;
+                let Some(&boundary_tok) = resolved.first() else {
+                    return Err(Error::frontend(FrontendError::Template(Failure::new(
+                        "decision template prefix-boundary mark did not align to a clean token boundary",
+                    ))));
+                };
+                if resolved.len() != 1 || boundary_tok == 0 || boundary_tok >= ids.len() {
+                    return Err(Error::frontend(FrontendError::Template(Failure::new(
+                        "decision template prefix-boundary mark must split nonempty prefix and suffix tokens",
+                    ))));
+                }
+                (ids, Some(boundary_tok))
+            }
+        } else {
+            let (seg_ids, seg_offsets) = encode_with_budget(
+                &self.tokenizer,
+                &text,
+                false,
+                &self.encode_threads,
+            )?;
+            let mut ids = Vec::with_capacity(seg_ids.len() + 16);
+            let mut offsets = Vec::with_capacity(seg_offsets.len() + 16);
+            self.push_segment(
+                &text,
+                &ordinary,
+                &seg_ids,
+                &seg_offsets,
+                0,
+                &mut ids,
+                &mut offsets,
+                None,
+                None,
+            )?;
+            (ids, None)
+        };
+        Ok(RenderedDecision {
+            #[cfg(test)]
+            text,
+            token_ids,
+            prefix_boundary,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_decision_batch(
+        &self,
+        contexts: &[Map<String, Json>],
+    ) -> Result<Vec<RenderedDecision>> {
+        let mut cache = DecisionRenderCache::default();
+        let mut results = Vec::with_capacity(contexts.len());
+        for context in contexts {
+            results.push(self.render_decision_question(context, &mut cache)?);
         }
         Ok(results)
     }

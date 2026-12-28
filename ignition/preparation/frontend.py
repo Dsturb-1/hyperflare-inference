@@ -569,6 +569,8 @@ def decision_settings(
         "slot_token_ids": ids,
     }
     if prefix_boundary_token_id is not None:
+        if not has_template:
+            raise ValueError("decision prefix_boundary_token_id requires has_template=True")
         if type(prefix_boundary_token_id) is not int or prefix_boundary_token_id < 0 or prefix_boundary_token_id >= in_vocab:
             raise ValueError(
                 f"decision prefix_boundary_token_id out of input vocabulary [0, {in_vocab}): {prefix_boundary_token_id!r}"

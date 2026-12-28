@@ -24,6 +24,16 @@ fn prompt_scoring_recognizes_features_without_protected_image_spans() {
     assert!(data.is_image_position(4));
     assert!(!data.is_image_position(5));
     assert!(!data.is_image_position(6));
+
+    // Text spans (e.g. PrefixLM decision spans) must never be misclassified as image positions.
+    let text_spans = PromptData {
+        spans: vec![0..4, 4..7],
+        spans_are_text: true,
+        ..PromptData::default()
+    };
+    for pos in 0..7 {
+        assert!(!text_spans.is_image_position(pos));
+    }
 }
 
 pub(super) fn config() -> ModelConfig {
@@ -4513,13 +4523,15 @@ fn validate_prompt_enforces_conditioning_ordering_bounds_and_span_alignment() {
         identity: [0x5a; 32],
     };
     let make_prompt = |conditioning: Vec<crate::cache::ConditioningEvent>,
-                       spans: Vec<std::ops::Range<usize>>| crate::server::Prompt {
+                       spans: Vec<std::ops::Range<usize>>,
+                       spans_are_text: bool| crate::server::Prompt {
         tokens: tokens.clone(),
         message_boundaries: Vec::new(),
         data: PromptData {
             positions: (0..tokens.len() as i64).map(|p| [p; 3]).collect(),
             vision_token_indices: vec![-1; tokens.len()],
             spans,
+            spans_are_text,
             ..Default::default()
         },
         conditioned_inputs: Vec::new(),
@@ -4546,28 +4558,44 @@ fn validate_prompt_enforces_conditioning_ordering_bounds_and_span_alignment() {
         prederived_cache_salt: None,
     };
 
-    // Valid aligned text-only span conditioning passes.
-    crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0), ev(4)], vec![0..4, 4..8]))
-        .unwrap();
+    // Valid aligned text-only span conditioning passes and text spans are not image positions.
+    let valid_text = make_prompt(vec![ev(0), ev(4)], vec![0..4, 4..8], true);
+    assert!(!valid_text.data.is_image_position(0));
+    assert!(!valid_text.data.is_image_position(5));
+    crate::model::admission::validate_prompt(&cfg, &valid_text).unwrap();
+    // Same spans without spans_are_text = true are treated as image spans and rejected on
+    // text-only cores.
+    let unmarked = make_prompt(vec![ev(0), ev(4)], vec![0..4, 4..8], false);
+    assert!(unmarked.data.is_image_position(0));
+    assert!(crate::model::admission::validate_prompt(&cfg, &unmarked).is_err());
     // Unanchored conditioning without spans fails.
-    assert!(crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0)], vec![])).is_err());
+    assert!(
+        crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0)], vec![], true))
+            .is_err()
+    );
     // Misaligned conditioning position (not matching any span.start) fails on text-only cores.
     assert!(
-        crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(2)], vec![0..4, 4..8]))
-            .is_err()
+        crate::model::admission::validate_prompt(
+            &cfg,
+            &make_prompt(vec![ev(2)], vec![0..4, 4..8], true)
+        )
+        .is_err()
     );
     // Out-of-order conditioning events fail.
     assert!(
         crate::model::admission::validate_prompt(
             &cfg,
-            &make_prompt(vec![ev(4), ev(0)], vec![0..4, 4..8])
+            &make_prompt(vec![ev(4), ev(0)], vec![0..4, 4..8], true)
         )
         .is_err()
     );
     // Out-of-bounds conditioning position fails.
     assert!(
-        crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(8)], vec![0..4, 4..8]))
-            .is_err()
+        crate::model::admission::validate_prompt(
+            &cfg,
+            &make_prompt(vec![ev(8)], vec![0..4, 4..8], true)
+        )
+        .is_err()
     );
     // Vision cores accept valid ordered in-bounds conditioning without text spans, but still
     // reject out-of-bounds or unordered events.
@@ -4579,7 +4607,20 @@ fn validate_prompt_enforces_conditioning_ordering_bounds_and_span_alignment() {
         patch_capacities: vec![4],
         patch_features: 0,
     };
-    crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0), ev(3)], vec![])).unwrap();
-    assert!(crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(3), ev(1)], vec![])).is_err());
-    assert!(crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(8)], vec![])).is_err());
+    crate::model::admission::validate_prompt(
+        &cfg,
+        &make_prompt(vec![ev(0), ev(3)], vec![], false),
+    )
+    .unwrap();
+    assert!(
+        crate::model::admission::validate_prompt(
+            &cfg,
+            &make_prompt(vec![ev(3), ev(1)], vec![], false)
+        )
+        .is_err()
+    );
+    assert!(
+        crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(8)], vec![], false))
+            .is_err()
+    );
 }

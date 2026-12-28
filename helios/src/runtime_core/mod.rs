@@ -104,6 +104,7 @@ pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<(
 }
 #[allow(clippy::too_many_arguments)]
 pub fn validate_decision_settings(
+    has_template: bool,
     max_slots: u32,
     slot_token_ids: &[u32],
     prefix_boundary_token_id: Option<u32>,
@@ -116,6 +117,9 @@ pub fn validate_decision_settings(
     if zero_kv {
         return Err("decision settings are only supported for autoregressive text cores".into());
     }
+    if vocabulary == 0 || input_vocabulary == 0 {
+        return Err("decision settings require positive vocabulary and input_vocabulary".into());
+    }
     if max_slots == 0 {
         return Err("decision max_slots must be positive".into());
     }
@@ -127,15 +131,21 @@ pub fn validate_decision_settings(
         if !seen.insert(id) {
             return Err("decision slot_token_ids must be unique".into());
         }
-        if vocabulary > 0 && u64::from(id) >= vocabulary {
+        if u64::from(id) >= vocabulary {
             return Err("decision slot_token_id exceeds model vocabulary".into());
         }
     }
-    if let Some(boundary_id) = prefix_boundary_token_id
-        && input_vocabulary > 0
-        && u64::from(boundary_id) >= input_vocabulary
-    {
-        return Err("decision prefix_boundary_token_id exceeds model input vocabulary".into());
+    if let Some(boundary_id) = prefix_boundary_token_id {
+        if !has_template {
+            return Err(
+                "decision prefix_boundary_token_id requires has_template = true".into(),
+            );
+        }
+        if u64::from(boundary_id) >= input_vocabulary {
+            return Err(
+                "decision prefix_boundary_token_id exceeds model input vocabulary".into(),
+            );
+        }
     }
     if has_image_tokens {
         return Err("decision settings are incompatible with image_tokens contracts".into());
