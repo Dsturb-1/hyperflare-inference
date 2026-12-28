@@ -1831,10 +1831,12 @@ impl PreparedContract {
                     }
                     if input.indexing != InputIndexing::PackedToken
                         || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                        || input.value_offset != 0
+                        || input.padding != 0
                         || !input.tensor.is_empty()
                     {
                         return Err(
-                            "prefill span bindings require packed_token int32 or int64 inputs without a tensor name"
+                            "prefill span bindings require packed_token int32 or int64 inputs with zero offset and padding and without a tensor name"
                                 .into(),
                         );
                     }

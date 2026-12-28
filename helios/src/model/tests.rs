@@ -4301,6 +4301,20 @@ fn prefill_span_bindings_pack_exact_offsets_and_reject_split_spans() {
 
 #[test]
 fn prefill_span_bindings_reject_non_prefill_graphs() {
+    let prune_manifest = |cfg: &mut ModelConfig, m: &mut crate::execution::ExecutionManifest| {
+        m.graphs
+            .retain(|g| !matches!(g.kind, GraphKind::Speculative | GraphKind::Vision));
+        for (i, g) in m.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        cfg.contract.graphs.retain(|g| {
+            !matches!(
+                g.kind,
+                GraphOperation::Speculative | GraphOperation::Vision
+            )
+        });
+    };
+
     let mut cfg = config();
     let decode = cfg
         .contract
@@ -4315,7 +4329,8 @@ fn prefill_span_bindings_reject_non_prefill_graphs() {
         0,
         0,
     ));
-    let m = manifest(&cfg);
+    let mut m = manifest(&cfg);
+    prune_manifest(&mut cfg, &mut m);
     assert!(cfg.contract.validate(&m).is_err());
     assert!(catalog::validate(&cfg, &m).is_err());
     assert!(Inputs::new(&cfg, &m).is_err());
@@ -4335,8 +4350,10 @@ fn prefill_span_bindings_reject_non_prefill_graphs() {
         0,
         0,
     ));
-    let bad_idx_m = manifest(&bad_idx_cfg);
+    let mut bad_idx_m = manifest(&bad_idx_cfg);
+    prune_manifest(&mut bad_idx_cfg, &mut bad_idx_m);
     assert!(bad_idx_cfg.contract.validate(&bad_idx_m).is_err());
+    assert!(catalog::validate(&bad_idx_cfg, &bad_idx_m).is_err());
 
     // Non-empty tensor name on prefill span binding must be rejected by PreparedContract::validate.
     let mut bad_tensor_cfg = config();
@@ -4355,39 +4372,90 @@ fn prefill_span_bindings_reject_non_prefill_graphs() {
     );
     binding.tensor = "unexpected".into();
     prefill.inputs.push(binding);
-    let bad_tensor_m = manifest(&bad_tensor_cfg);
+    let mut bad_tensor_m = manifest(&bad_tensor_cfg);
+    prune_manifest(&mut bad_tensor_cfg, &mut bad_tensor_m);
     assert!(bad_tensor_cfg.contract.validate(&bad_tensor_m).is_err());
+
+    // Non-zero value_offset must be rejected so out-of-span/mixed zeros stay exact 0.
+    let mut bad_offset_cfg = config();
+    let prefill = bad_offset_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap();
+    prefill.inputs.push(testing::binding(
+        "prefill_span_left",
+        ValueSource::PrefillSpanLeft,
+        InputIndexing::PackedToken,
+        1,
+        0,
+    ));
+    let mut bad_offset_m = manifest(&bad_offset_cfg);
+    prune_manifest(&mut bad_offset_cfg, &mut bad_offset_m);
+    assert!(bad_offset_cfg.contract.validate(&bad_offset_m).is_err());
+
+    // Non-zero padding must be rejected by PreparedContract::validate.
+    let mut bad_pad_cfg = config();
+    let prefill = bad_pad_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap();
+    prefill.inputs.push(testing::binding(
+        "prefill_span_right",
+        ValueSource::PrefillSpanRight,
+        InputIndexing::PackedToken,
+        0,
+        -1,
+    ));
+    let mut bad_pad_m = manifest(&bad_pad_cfg);
+    prune_manifest(&mut bad_pad_cfg, &mut bad_pad_m);
+    assert!(bad_pad_cfg.contract.validate(&bad_pad_m).is_err());
 }
 
 #[test]
 fn prefill_span_bindings_zero_fill_mixed_decode_lanes() {
     let mut cfg = config();
-    let mixed = cfg
+    for graph in cfg
         .contract
         .graphs
         .iter_mut()
-        .find(|g| g.kind == GraphOperation::Mixed)
-        .expect("config includes mixed graph");
-    mixed.inputs.push(testing::binding(
-        "prefill_span_left",
-        ValueSource::PrefillSpanLeft,
-        InputIndexing::PackedToken,
-        0,
-        0,
-    ));
-    mixed.inputs.push(testing::binding(
-        "prefill_span_right",
-        ValueSource::PrefillSpanRight,
-        InputIndexing::PackedToken,
-        0,
-        0,
-    ));
-    let m = manifest(&cfg);
+        .filter(|g| g.kind == GraphOperation::Prefill)
+    {
+        graph.inputs.push(testing::binding(
+            "prefill_span_left",
+            ValueSource::PrefillSpanLeft,
+            InputIndexing::PackedToken,
+            0,
+            0,
+        ));
+        graph.inputs.push(testing::binding(
+            "prefill_span_right",
+            ValueSource::PrefillSpanRight,
+            InputIndexing::PackedToken,
+            0,
+            0,
+        ));
+    }
+    let mut m = mixed_manifest(&mut cfg, 1);
+    m.graphs
+        .retain(|g| !matches!(g.kind, GraphKind::Speculative | GraphKind::Vision));
+    for (i, g) in m.graphs.iter_mut().enumerate() {
+        g.handle = i + 1;
+    }
+    cfg.contract.graphs.retain(|g| {
+        !matches!(
+            g.kind,
+            GraphOperation::Speculative | GraphOperation::Vision
+        )
+    });
     let mixed_desc = m
         .graphs
         .iter()
-        .find(|g| g.kind == GraphKind::Mixed)
-        .expect("manifest includes mixed graph")
+        .find(|g| g.kind == GraphKind::Mixed && g.prefill_capacity == 64)
+        .expect("manifest includes mixed-64 graph")
         .clone();
     catalog::validate(&cfg, &m).unwrap();
 
@@ -4397,11 +4465,14 @@ fn prefill_span_bindings_zero_fill_mixed_decode_lanes() {
     scheduler
         .prefill_graphs(&[cfg.limits.prefill_chunk_size])
         .unwrap();
+    scheduler.mixed_graphs(&[(2, 1, 64), (2, 1, 128)]).unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
 
-    let prompt: Vec<u32> = (10..26).collect();
+    let prompt_d: Vec<u32> = vec![7; 65];
+    let prompt_p: Vec<u32> = (100..116).collect();
     let d = scheduler
         .admit(RequestSpec {
-            prompt: prompt.clone(),
+            prompt: prompt_d.clone(),
             message_boundaries: vec![],
             conditioning: vec![],
             max_new_tokens: 4,
@@ -4413,9 +4484,32 @@ fn prefill_span_bindings_zero_fill_mixed_decode_lanes() {
             cache_write_policy: Default::default(),
         })
         .unwrap();
+    // Transition `d` into RequestPhase::Decode via Init + Prefill + Snapshot completions.
+    for (fence, kind, consumed, generated, token) in [
+        (1, GraphKind::Init, 0, 0, -1),
+        (2, GraphKind::Prefill, prompt_d.len() as i64, 1, 7),
+    ] {
+        let plan = scheduler.phase_plan(kind, Some(d));
+        scheduler.commit(&plan, Fence(fence)).unwrap();
+        let mut records = vec![CompletionRecord::default(); 4];
+        records[d.slot as usize] = CompletionRecord {
+            generation: d.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            ..Default::default()
+        };
+        scheduler
+            .complete(Fence(fence), &records, Default::default())
+            .unwrap();
+    }
+    retain_prompt(&mut scheduler, 3);
+
     let p = scheduler
         .admit(RequestSpec {
-            prompt: prompt.clone(),
+            prompt: prompt_p.clone(),
             message_boundaries: vec![],
             conditioning: vec![],
             max_new_tokens: 4,
@@ -4426,10 +4520,24 @@ fn prefill_span_bindings_zero_fill_mixed_decode_lanes() {
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
         })
+        .unwrap();
+    // Transition `p` into RequestPhase::Prefill via Init completion.
+    let init = scheduler.phase_plan(GraphKind::Init, Some(p));
+    scheduler.commit(&init, Fence(4)).unwrap();
+    let mut records = vec![CompletionRecord::default(); 4];
+    records[p.slot as usize] = CompletionRecord {
+        generation: p.generation as i64,
+        submission_sequence: 4,
+        token_id: -1,
+        status: 1,
+        ..Default::default()
+    };
+    scheduler
+        .complete(Fence(4), &records, Default::default())
         .unwrap();
 
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
-    for h in [d, p] {
+    for (h, prompt) in [(d, &prompt_d), (p, &prompt_p)] {
         admissions[h.slot as usize] = Some(Admission {
             handle: h,
             sampling: SamplingParameters::default(),
