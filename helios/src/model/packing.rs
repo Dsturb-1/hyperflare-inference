@@ -977,65 +977,70 @@ impl Inputs {
                     | PrefillSpanLeft
                     | PrefillSpanRight => {
                         if !lane_kind.is_prefill() {
-                            continue;
-                        }
-                        let start = usize::try_from(lane.start_position)
-                            .map_err(|_| "prompt offset overflow")?;
-                        let end = start
-                            .checked_add(lane.tokens)
-                            .ok_or("prompt extent overflow")?;
-                        match binding.source {
-                            PromptPosition => values.extend(
-                                admission
-                                    .data
-                                    .positions
-                                    .get(start..end)
-                                    .ok_or("prompt positions exceed admission")?
-                                    .iter()
-                                    .flatten(),
-                            ),
-                            ImageFeatureIndex => values.extend(
-                                admission
-                                    .data
-                                    .vision_token_indices
-                                    .get(start..end)
-                                    .ok_or("image indices exceed admission")?
-                                    .iter()
-                                    .map(|v| {
-                                        let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
-                                        if index >= frame.config.contract.vision.features_per_request as i64 {
-                                            return Err("image feature index exceeds prepared execution arena".into());
-                                        }
-                                        Ok(index)
-                                    })
-                                    .collect::<Result<Vec<_>>>()?,
-                            ),
-                            _ => {
+                            if matches!(binding.source, PrefillSpanLeft | PrefillSpanRight) {
                                 values.resize(lane.tokens, 0);
-                                for span in admission
-                                    .data
-                                    .spans
-                                    .iter()
-                                    .filter(|s| s.start < end && s.end > start)
-                                {
-                                    if span.start < start || span.end > end {
-                                        return Err(if matches!(
-                                            binding.source,
-                                            ImageLeftContext | ImageRightContext
-                                        ) {
-                                            "prefill splits an atomic image span"
-                                        } else {
-                                            "prefill splits an atomic prefill span"
-                                        }
-                                        .into());
-                                    }
-                                    for position in span.clone() {
-                                        values[position - start] =
-                                            if matches!(binding.source, ImageLeftContext | PrefillSpanLeft) {
-                                                position - span.start
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            let start = usize::try_from(lane.start_position)
+                                .map_err(|_| "prompt offset overflow")?;
+                            let end = start
+                                .checked_add(lane.tokens)
+                                .ok_or("prompt extent overflow")?;
+                            match binding.source {
+                                PromptPosition => values.extend(
+                                    admission
+                                        .data
+                                        .positions
+                                        .get(start..end)
+                                        .ok_or("prompt positions exceed admission")?
+                                        .iter()
+                                        .flatten(),
+                                ),
+                                ImageFeatureIndex => values.extend(
+                                    admission
+                                        .data
+                                        .vision_token_indices
+                                        .get(start..end)
+                                        .ok_or("image indices exceed admission")?
+                                        .iter()
+                                        .map(|v| {
+                                            let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
+                                            if index >= frame.config.contract.vision.features_per_request as i64 {
+                                                return Err("image feature index exceeds prepared execution arena".into());
+                                            }
+                                            Ok(index)
+                                        })
+                                        .collect::<Result<Vec<_>>>()?,
+                                ),
+                                _ => {
+                                    values.resize(lane.tokens, 0);
+                                    for span in admission
+                                        .data
+                                        .spans
+                                        .iter()
+                                        .filter(|s| s.start < end && s.end > start)
+                                    {
+                                        if span.start < start || span.end > end {
+                                            return Err(if matches!(
+                                                binding.source,
+                                                ImageLeftContext | ImageRightContext
+                                            ) {
+                                                "prefill splits an atomic image span"
                                             } else {
-                                                span.end - position - 1
-                                            } as i64;
+                                                "prefill splits an atomic prefill span"
+                                            }
+                                            .into());
+                                        }
+                                        for position in span.clone() {
+                                            values[position - start] =
+                                                if matches!(binding.source, ImageLeftContext | PrefillSpanLeft) {
+                                                    position - span.start
+                                                } else {
+                                                    span.end - position - 1
+                                                } as i64;
+                                        }
                                     }
                                 }
                             }

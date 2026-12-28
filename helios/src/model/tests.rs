@@ -4180,5 +4180,216 @@ fn prefill_span_bindings_reject_non_prefill_graphs() {
         0,
     ));
     let m = manifest(&cfg);
+    assert!(cfg.contract.validate(&m).is_err());
+    assert!(catalog::validate(&cfg, &m).is_err());
     assert!(Inputs::new(&cfg, &m).is_err());
+
+    // Wrong indexing on prefill graph must also be rejected by PreparedContract::validate.
+    let mut bad_idx_cfg = config();
+    let prefill = bad_idx_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap();
+    prefill.inputs.push(testing::binding(
+        "prefill_span_left",
+        ValueSource::PrefillSpanLeft,
+        InputIndexing::RequestRow,
+        0,
+        0,
+    ));
+    let bad_idx_m = manifest(&bad_idx_cfg);
+    assert!(bad_idx_cfg.contract.validate(&bad_idx_m).is_err());
+
+    // Non-empty tensor name on prefill span binding must be rejected by PreparedContract::validate.
+    let mut bad_tensor_cfg = config();
+    let prefill = bad_tensor_cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap();
+    let mut binding = testing::binding(
+        "prefill_span_left",
+        ValueSource::PrefillSpanLeft,
+        InputIndexing::PackedToken,
+        0,
+        0,
+    );
+    binding.tensor = "unexpected".into();
+    prefill.inputs.push(binding);
+    let bad_tensor_m = manifest(&bad_tensor_cfg);
+    assert!(bad_tensor_cfg.contract.validate(&bad_tensor_m).is_err());
+}
+
+#[test]
+fn prefill_span_bindings_zero_fill_mixed_decode_lanes() {
+    let mut cfg = config();
+    let mixed = cfg
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.kind == GraphOperation::Mixed)
+        .expect("config includes mixed graph");
+    mixed.inputs.push(testing::binding(
+        "prefill_span_left",
+        ValueSource::PrefillSpanLeft,
+        InputIndexing::PackedToken,
+        0,
+        0,
+    ));
+    mixed.inputs.push(testing::binding(
+        "prefill_span_right",
+        ValueSource::PrefillSpanRight,
+        InputIndexing::PackedToken,
+        0,
+        0,
+    ));
+    let m = manifest(&cfg);
+    let mixed_desc = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Mixed)
+        .expect("manifest includes mixed graph")
+        .clone();
+    catalog::validate(&cfg, &m).unwrap();
+
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut scheduler =
+        RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+    scheduler
+        .prefill_graphs(&[cfg.limits.prefill_chunk_size])
+        .unwrap();
+
+    let prompt: Vec<u32> = (10..26).collect();
+    let d = scheduler
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    let p = scheduler
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    for h in [d, p] {
+        admissions[h.slot as usize] = Some(Admission {
+            handle: h,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            prompt: prompt.clone(),
+            data: PromptData {
+                positions: (0..prompt.len() as i64).map(|pos| [pos; 3]).collect(),
+                vision_token_indices: vec![-1; prompt.len()],
+                spans: vec![0..4],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+        });
+    }
+
+    let read_uploads = |uploads: &[crate::execution::Upload<'_>], name: &str| -> Vec<(usize, Vec<i64>)> {
+        uploads
+            .iter()
+            .filter(|u| u.buffer == name)
+            .map(|u| {
+                let vals = u
+                    .bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                (u.offset, vals)
+            })
+            .collect()
+    };
+
+    // Case 1: Mixed step with decode lane 0 (1 token) + prefill lane 1 (4 tokens, span [0..4)).
+    let step_mixed = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: mixed_desc.batch_capacity,
+        token_capacity: mixed_desc.token_capacity,
+        packed_token_capacity: 0,
+        mixed: Some(crate::scheduler::MixedStep {
+            prefill_capacity: mixed_desc.prefill_capacity,
+            prefill_row: Some(1),
+            speculative: false,
+        }),
+        lanes: vec![
+            crate::scheduler::ScheduledLane {
+                request: d,
+                start_position: 0,
+                tokens: 1,
+            },
+            crate::scheduler::ScheduledLane {
+                request: p,
+                start_position: 0,
+                tokens: 4,
+            },
+        ],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step_mixed, &admissions).unwrap();
+    assert_eq!(
+        read_uploads(&inputs.uploads(), "prefill_span_left"),
+        vec![(0, vec![0]), (8, vec![0, 1, 2, 3])]
+    );
+    assert_eq!(
+        read_uploads(&inputs.uploads(), "prefill_span_right"),
+        vec![(0, vec![0]), (8, vec![3, 2, 1, 0])]
+    );
+
+    // Case 2: Decode-only Mixed step (prefill_row = None) still explicitly zero-fills offset 0.
+    let step_decode_only = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: mixed_desc.batch_capacity,
+        token_capacity: mixed_desc.token_capacity,
+        packed_token_capacity: 0,
+        mixed: Some(crate::scheduler::MixedStep {
+            prefill_capacity: mixed_desc.prefill_capacity,
+            prefill_row: None,
+            speculative: false,
+        }),
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: d,
+            start_position: 0,
+            tokens: 1,
+        }],
+        requires_feedback: false,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step_decode_only, &admissions).unwrap();
+    assert_eq!(
+        read_uploads(&inputs.uploads(), "prefill_span_left"),
+        vec![(0, vec![0])]
+    );
+    assert_eq!(
+        read_uploads(&inputs.uploads(), "prefill_span_right"),
+        vec![(0, vec![0])]
+    );
 }
