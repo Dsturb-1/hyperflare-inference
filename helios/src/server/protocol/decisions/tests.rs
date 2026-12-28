@@ -1011,7 +1011,7 @@ fn decision_template_preserves_special_slot_tokens_and_blocks_non_special_marker
 }
 
 #[test]
-fn decision_template_metaspace_prepend_falls_back_to_whole_text_tokenization() {
+fn decision_template_metaspace_prepend_splits_cleanly_at_token_boundary() {
     use crate::frontend::{Asset, DecisionSettings, Frontend, FrontendAssets};
     use sha2::{Digest, Sha256};
     use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
