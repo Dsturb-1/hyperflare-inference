@@ -1016,12 +1016,12 @@ impl Inputs {
                                 ),
                                 _ => {
                                     values.resize(lane.tokens, 0);
-                                    for span in admission
-                                        .data
-                                        .spans
-                                        .iter()
-                                        .filter(|s| s.start < end && s.end > start)
-                                    {
+                                    let first =
+                                        admission.data.spans.partition_point(|s| s.end <= start);
+                                    for span in &admission.data.spans[first..] {
+                                        if span.start >= end {
+                                            break;
+                                        }
                                         if span.start < start || span.end > end {
                                             return Err(if matches!(
                                                 binding.source,
