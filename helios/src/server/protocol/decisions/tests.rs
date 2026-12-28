@@ -1136,17 +1136,42 @@ fn shared_prefix_warmup_subtracts_cold_warmup_and_guards_prompt_data() {
         }
     };
 
-    // Valid shared-prefix prompts produce a 4-token warmup anchor.
+    // Valid shared-prefix prompts produce a 4-token warmup anchor when snapshots > 0.
     let valid = vec![make_prompt(50, false), make_prompt(51, false)];
-    let warmup = derive_shared_prefix_warmup(&valid).unwrap();
+    let warmup = derive_shared_prefix_warmup(&valid, 16).unwrap();
     assert_eq!(warmup.tokens, vec![10, 11, 12, 13]);
     assert!(warmup.prefill_only);
     assert_eq!(warmup.data.spans, vec![0..4]);
     assert_eq!(warmup.conditioning.len(), 1);
 
+    // Checkpoint-disabled servers (limits.snapshots == 0) skip warmup derivation.
+    assert!(derive_shared_prefix_warmup(&valid, 0).is_none());
+
     // Populated 3D positions refuse warmup derivation defensively.
     let with_pos = vec![make_prompt(50, true), make_prompt(51, true)];
-    assert!(derive_shared_prefix_warmup(&with_pos).is_none());
+    assert!(derive_shared_prefix_warmup(&with_pos, 16).is_none());
+
+    // Alternating prefixes with equal length must never return a mismatched cached hash.
+    let mut cache = None;
+    let mut alt_prompts: Vec<Prompt> = Vec::new();
+    let seqs = [
+        vec![1u32, 2, 3, 10],
+        vec![4u32, 5, 6, 11],
+        vec![1u32, 2, 3, 12],
+    ];
+    let mut events = Vec::new();
+    for tokens in seqs {
+        let spans = vec![0..3, 3..4];
+        let ev = cached_prefix_conditioning_event(&mut cache, &alt_prompts, &tokens, 3, &spans);
+        events.push(ev);
+        let mut p = make_prompt(tokens[3], false);
+        p.tokens = tokens;
+        alt_prompts.push(p);
+    }
+    assert_eq!(events[0], prefix_conditioning_event(&[1, 2, 3], &[0..3, 3..4]));
+    assert_eq!(events[1], prefix_conditioning_event(&[4, 5, 6], &[0..3, 3..4]));
+    assert_eq!(events[2], events[0]);
+    assert_ne!(events[2], events[1]);
 
     // Cold warmup (prompt_tokens=100, reused=0) reports uncached_warmup=100; subtracting it from
     // N=3 questions each hitting 100 cached tokens yields (N-1)*100 = 200 cached tokens.
@@ -1194,4 +1219,94 @@ fn shared_prefix_warmup_subtracts_cold_warmup_and_guards_prompt_data() {
         ))
         .unwrap();
     assert_eq!(usage_warm, [330, 300, 3]);
+}
+
+#[test]
+fn render_decision_batch_dirty_region_adjacent_to_non_closing_mark_matches_whole_text() {
+    use tokenizers::models::bpe::{BPE, Vocab};
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+    use tokenizers::{AddedToken, Tokenizer};
+
+    // Byte-level BPE with a merge across `" "` + `"<"` -> `" <"` and a spelled control `<turn|>`
+    // right after a non-closing `{% mark %}`: split tokenization must detect `suffix_first_dirty`
+    // and fall back to whole-text encoding so `" "` and `"<"` merge identically.
+    let vocab_tokens = [
+        "h", "i", " ", "<", "t", "u", "r", "n", "|", ">", "w", " <", "hi", "tu", "rn",
+    ];
+    let vocab: Vocab = vocab_tokens
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((*s).to_string(), i as u32))
+        .collect();
+    let merges = vec![
+        (" ".to_string(), "<".to_string()),
+        ("h".to_string(), "i".to_string()),
+        ("t".to_string(), "u".to_string()),
+        ("r".to_string(), "n".to_string()),
+    ];
+    let mut tok = Tokenizer::new(BPE::builder().vocab_and_merges(vocab, merges).build().unwrap());
+    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+    let _ = tok.add_special_tokens([
+        AddedToken::from("<bos>", true),
+        AddedToken::from("<turn|>", true),
+    ]);
+    let tok_json = tok.to_string(false).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "helios_decision_dirty_mark_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok_path = dir.join("tokenizer.json");
+    let chat_path = dir.join("chat.jinja");
+    let dec_path = dir.join("decision.jinja");
+    std::fs::write(&tok_path, &tok_json).unwrap();
+    std::fs::write(&chat_path, "{{ messages[0].content }}").unwrap();
+    // Non-closing mark immediately after trailing space in prefix, followed by user instructions
+    // spelling the control token `<turn|>`.
+    std::fs::write(&dec_path, "<bos>{{ state }} {%- mark -%}{{ instructions }}<turn|>").unwrap();
+
+    let asset = |p: &std::path::Path| crate::frontend::Asset {
+        path: p.to_path_buf(),
+        range: None,
+        sha256: String::new(),
+    };
+    let frontend = crate::frontend::Frontend::load(
+        crate::frontend::FrontendAssets {
+            tokenizer: asset(&tok_path),
+            tokens: Default::default(),
+            chat_template: Some(asset(&chat_path)),
+        },
+        serde_json::Map::new(),
+    )
+    .unwrap()
+    .with_decision_settings(Some(crate::frontend::DecisionSettings {
+        has_template: true,
+        max_slots: 2,
+        slot_token_ids: vec![0, 1],
+        prefix_boundary_token_id: None,
+    }))
+    .with_decision_template(asset(&dec_path))
+    .unwrap();
+
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("state".into(), serde_json::json!("hi"));
+    ctx.insert("instructions".into(), serde_json::json!("<turn|>w"));
+    let batch = frontend.render_decision_batch(&[ctx]).unwrap();
+    assert_eq!(batch.len(), 1);
+    let ids = &batch[0].token_ids;
+
+    // Whole-text reference: `<bos>` (special), ordinary `"hi <turn|>w"` (where `" "` + `"<"`
+    // merges to `" <"` token id 11), and trailing template `<turn|>` (special).
+    let merged_space_lt = tok.token_to_id(" <").unwrap();
+    let turn_id = tok.token_to_id("<turn|>").unwrap();
+    assert!(
+        ids.contains(&merged_space_lt),
+        "expected merged ' <' token ({merged_space_lt}) via whole-text fallback, got {ids:?}"
+    );
+    assert_eq!(
+        ids.iter().filter(|&&id| id == turn_id).count(),
+        1,
+        "only the template-written trailing <turn|> may tokenize as special, got {ids:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

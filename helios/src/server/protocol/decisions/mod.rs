@@ -858,6 +858,7 @@ fn suffix_conditioning_event(
     }
 }
 
+#[cfg(test)]
 fn span_conditioning(
     tokens: &[u32],
     prefix_len: usize,
@@ -891,9 +892,9 @@ fn core_parameters_match(
 }
 
 /// Anchor only a complete text span whose cache identity is shared by every question.
-/// Without checkpoint writes, scoring the first question is still the fallback.
-fn derive_shared_prefix_warmup(prompts: &[Prompt]) -> Option<Prompt> {
-    if prompts.len() < 2 {
+/// Without checkpoint writes or snapshot capacity, scoring the first question is still the fallback.
+fn derive_shared_prefix_warmup(prompts: &[Prompt], snapshots: u32) -> Option<Prompt> {
+    if prompts.len() < 2 || snapshots == 0 {
         return None;
     }
     let first = &prompts[0];
@@ -937,6 +938,28 @@ fn derive_shared_prefix_warmup(prompts: &[Prompt]) -> Option<Prompt> {
     anchor.logprobs = false;
     anchor.logprob_token_ids.clear();
     Some(anchor)
+}
+
+/// Reuse the prefix SHA-256 across questions sharing the exact prefix tokens at `boundary`.
+/// Stores the cached prompt's index so alternating prefixes never return a mismatched hash.
+fn cached_prefix_conditioning_event(
+    cache: &mut Option<(usize, usize, crate::cache::ConditioningEvent)>,
+    prompts: &[Prompt],
+    tokens: &[u32],
+    boundary: usize,
+    spans: &[std::ops::Range<usize>],
+) -> crate::cache::ConditioningEvent {
+    if let Some((cached_idx, prev_len, prev_event)) = *cache
+        && prev_len == boundary
+        && prompts
+            .get(cached_idx)
+            .is_some_and(|p| p.tokens.get(..boundary) == tokens.get(..boundary))
+    {
+        return prev_event;
+    }
+    let event = prefix_conditioning_event(&tokens[..boundary], spans);
+    *cache = Some((prompts.len(), boundary, event));
+    event
 }
 
 fn prepare_template_questions(
@@ -1070,13 +1093,9 @@ fn prepare_template_questions(
         .contract
         .resolve_core_parameters(&Default::default())?;
     let mut prompts: Vec<Prompt> = Vec::with_capacity(rendered_batch.len());
-    // Cache prefix SHA-256 across questions sharing the same prefix tokens and prefix spans
-    // so multi-question batches over large states hash the shared prefix only once.
-    let mut cached_prefix_hash: Option<(
-        usize,
-        Vec<std::ops::Range<usize>>,
-        crate::cache::ConditioningEvent,
-    )> = None;
+    // Cache prefix SHA-256 across questions sharing the same prefix tokens so multi-question
+    // batches over large states hash the shared prefix only once.
+    let mut cached_prefix_hash: Option<(usize, usize, crate::cache::ConditioningEvent)> = None;
     for (rendered, ids) in rendered_batch.into_iter().zip(requested_ids) {
         let boundary_spans = match rendered.prefix_boundary {
             Some(boundary) => Some((
@@ -1118,27 +1137,13 @@ fn prepare_template_questions(
                     .collect();
                 preserve_message_anchor = !message_boundaries.is_empty();
             }
-            let prefix_spans: Vec<std::ops::Range<usize>> = spans
-                .iter()
-                .filter(|s| s.end <= boundary)
-                .cloned()
-                .collect();
-            let prefix_event = match (&cached_prefix_hash, prompts.first()) {
-                (Some((prev_len, prev_spans, prev_event)), Some(first_prompt))
-                    if *prev_len == boundary
-                        && *prev_spans == prefix_spans
-                        && first_prompt.tokens.get(..boundary)
-                            == rendered.token_ids.get(..boundary) =>
-                {
-                    *prev_event
-                }
-                _ => {
-                    let event =
-                        prefix_conditioning_event(&rendered.token_ids[..boundary], &spans);
-                    cached_prefix_hash = Some((boundary, prefix_spans, event));
-                    event
-                }
-            };
+            let prefix_event = cached_prefix_conditioning_event(
+                &mut cached_prefix_hash,
+                &prompts,
+                &rendered.token_ids,
+                boundary,
+                &spans,
+            );
             let suffix_event =
                 suffix_conditioning_event(&rendered.token_ids[boundary..], boundary, &spans);
             conditioning = vec![prefix_event, suffix_event];
@@ -1206,6 +1211,8 @@ fn prepare_questions(
     let candidates = candidates();
     let added_vocabulary = state.frontend.tokenizer().get_added_vocabulary();
     let mut prompts = Vec::new();
+    let mut cached_causal_prefix_hash: Option<(usize, usize, crate::cache::ConditioningEvent)> =
+        None;
     let mut used = HashSet::new();
     for question in questions {
         if question.options.len() > config.logprob_token_id_capacity {
@@ -1309,8 +1316,19 @@ fn prepare_questions(
                     config.limits.prefill_chunk_size,
                 )?;
                 let prefix_len = spans[0].end;
-                prepared.prompt.conditioning =
-                    span_conditioning(&prepared.prompt.tokens, prefix_len, &spans);
+                let prefix_event = cached_prefix_conditioning_event(
+                    &mut cached_causal_prefix_hash,
+                    &prompts,
+                    &prepared.prompt.tokens,
+                    prefix_len,
+                    &spans,
+                );
+                let suffix_event = suffix_conditioning_event(
+                    &prepared.prompt.tokens[prefix_len..],
+                    prefix_len,
+                    &spans,
+                );
+                prepared.prompt.conditioning = vec![prefix_event, suffix_event];
                 prepared.prompt.message_boundaries = vec![prefix_len];
                 prepared.prompt.preserve_message_anchor = true;
                 prepared.prompt.data.spans = spans;
@@ -1451,7 +1469,7 @@ async fn score(
 ) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
     let (model, _) = state.text_runtime()?;
     let warmup = if state.frontend.has_decision_template() {
-        derive_shared_prefix_warmup(&prompts)
+        derive_shared_prefix_warmup(&prompts, model.config().limits.snapshots)
     } else {
         None
     };

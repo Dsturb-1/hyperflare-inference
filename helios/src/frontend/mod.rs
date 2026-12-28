@@ -1794,7 +1794,7 @@ impl Frontend {
         })
     }
 
-    fn with_decision_settings(mut self, decision: Option<DecisionSettings>) -> Self {
+    pub(crate) fn with_decision_settings(mut self, decision: Option<DecisionSettings>) -> Self {
         if let Some(settings) = decision.as_ref() {
             let mut decision_controls: Vec<u32> = settings.slot_token_ids.clone();
             if let Some(boundary_id) = settings.prefix_boundary_token_id {
@@ -1877,7 +1877,8 @@ impl Frontend {
         })?;
         let parallel_ok = tokenizer_is_parallel_eligible(&self.tokenizer, false);
         let mut results = Vec::with_capacity(contexts.len());
-        let mut cached_prefix: Option<(String, Vec<std::ops::Range<usize>>, Vec<u32>)> = None;
+        let mut cached_prefix: Option<(String, Vec<std::ops::Range<usize>>, Vec<u32>, bool, bool)> =
+            None;
         for context in contexts {
             let rendered = template
                 .render_with_trusted_keys(context, &[], &["labels", "label_list"], &["label"])
@@ -1921,6 +1922,7 @@ impl Frontend {
                         self.straddle_half,
                     )
                     .is_some();
+                let mut split_result: Option<(Vec<u32>, Option<usize>)> = None;
                 if split_ok {
                     let prefix_text = &text[..mark_byte];
                     let suffix_text = &text[mark_byte..];
@@ -1942,7 +1944,7 @@ impl Frontend {
                         .collect();
                     let needs_encode = !matches!(
                         cached_prefix.as_ref(),
-                        Some((prev_text, prev_ord, _))
+                        Some((prev_text, prev_ord, _, _, _))
                             if prev_text == prefix_text && prev_ord == &prefix_ordinary
                     );
                     if needs_encode {
@@ -1954,6 +1956,8 @@ impl Frontend {
                         )?;
                         let mut p_ids = Vec::with_capacity(seg_ids.len() + 16);
                         let mut p_offsets = Vec::with_capacity(seg_offsets.len() + 16);
+                        let mut p_cuts = Vec::new();
+                        let mut p_dirty = Vec::new();
                         self.push_segment(
                             prefix_text,
                             &prefix_ordinary,
@@ -1962,12 +1966,24 @@ impl Frontend {
                             0,
                             &mut p_ids,
                             &mut p_offsets,
-                            None,
-                            None,
+                            Some(&mut p_cuts),
+                            Some(&mut p_dirty),
                         )?;
-                        cached_prefix = Some((prefix_text.to_owned(), prefix_ordinary, p_ids));
+                        let prefix_ends_closing = p_cuts.last().is_some_and(|cut| {
+                            cut.byte_end == prefix_text.len() && cut.after_closing_token
+                        });
+                        let prefix_last_dirty =
+                            p_dirty.last().is_some_and(|range| range.end == p_ids.len());
+                        cached_prefix = Some((
+                            prefix_text.to_owned(),
+                            prefix_ordinary,
+                            p_ids,
+                            prefix_ends_closing,
+                            prefix_last_dirty,
+                        ));
                     }
-                    let prefix_tokens: &[u32] = &cached_prefix.as_ref().unwrap().2;
+                    let (_, _, prefix_tokens, prefix_ends_closing, prefix_last_dirty) =
+                        cached_prefix.as_ref().unwrap();
                     let (seg_ids, seg_offsets) = encode_with_budget(
                         &self.tokenizer,
                         suffix_text,
@@ -1976,7 +1992,7 @@ impl Frontend {
                     )?;
                     let mut s_ids = Vec::with_capacity(seg_ids.len() + 16);
                     let mut s_offsets = Vec::with_capacity(seg_offsets.len() + 16);
-                    self.push_segment(
+                    let suffix_first_dirty = self.push_segment(
                         suffix_text,
                         &suffix_ordinary,
                         &seg_ids,
@@ -1987,11 +2003,16 @@ impl Frontend {
                         None,
                         None,
                     )?;
-                    let prefix_len = prefix_tokens.len();
-                    let mut ids = Vec::with_capacity(prefix_len + s_ids.len());
-                    ids.extend_from_slice(prefix_tokens);
-                    ids.extend_from_slice(&s_ids);
-                    (ids, Some(prefix_len))
+                    if *prefix_ends_closing || (!*prefix_last_dirty && !suffix_first_dirty) {
+                        let prefix_len = prefix_tokens.len();
+                        let mut ids = Vec::with_capacity(prefix_len + s_ids.len());
+                        ids.extend_from_slice(prefix_tokens);
+                        ids.extend_from_slice(&s_ids);
+                        split_result = Some((ids, Some(prefix_len)));
+                    }
+                }
+                if let Some(res) = split_result {
+                    res
                 } else {
                     let (seg_ids, seg_offsets) = encode_with_budget(
                         &self.tokenizer,

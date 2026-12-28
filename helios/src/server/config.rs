@@ -69,9 +69,16 @@ fn load_frontend_inner(
         expected.push("decision_template");
     }
     if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
-        return Err(
-            format!("runtime assets must contain exactly {}", expected.join(" and ")).into(),
-        );
+        let formatted = match expected.as_slice() {
+            [only] => (*only).to_string(),
+            [first, second] => format!("{first} and {second}"),
+            many => format!(
+                "{}, and {}",
+                many[..many.len() - 1].join(", "),
+                many[many.len() - 1]
+            ),
+        };
+        return Err(format!("runtime assets must contain exactly {formatted}").into());
     }
     let asset = |name: &str| -> Result<Asset> {
         let descriptor = assets
@@ -136,41 +143,20 @@ fn validate_decision_settings(
     model: &ModelConfig,
     decision: &crate::frontend::DecisionSettings,
 ) -> Result<()> {
-    if model.contract.is_zero_kv() {
-        return Err("decision settings are only supported for autoregressive text cores".into());
-    }
+    crate::runtime_core::validate_decision_settings(
+        decision.max_slots,
+        &decision.slot_token_ids,
+        decision.prefix_boundary_token_id,
+        model.contract.is_zero_kv(),
+        model.contract.vocabulary as u64,
+        model.contract.input_vocabulary as u64,
+        model.contract.frontend.image_tokens.is_some(),
+        model.contract.frontend.position_dimensions as u32,
+    )?;
     if model.logprob_token_id_capacity == 0 {
         return Err(
             "decision settings require a model core with logprob_token_id_capacity > 0".into(),
         );
-    }
-    if decision.max_slots == 0 {
-        return Err("decision max_slots must be positive".into());
-    }
-    if decision.slot_token_ids.is_empty()
-        || decision.slot_token_ids.len() > decision.max_slots as usize
-    {
-        return Err("decision slot_token_ids must be nonempty and within max_slots".into());
-    }
-    let mut seen = std::collections::HashSet::with_capacity(decision.slot_token_ids.len());
-    for &id in &decision.slot_token_ids {
-        if !seen.insert(id) {
-            return Err("decision slot_token_ids must be unique".into());
-        }
-        if id as usize >= model.contract.vocabulary {
-            return Err("decision slot_token_id exceeds model vocabulary".into());
-        }
-    }
-    if let Some(boundary_id) = decision.prefix_boundary_token_id
-        && boundary_id as usize >= model.contract.input_vocabulary
-    {
-        return Err("decision prefix_boundary_token_id exceeds model input vocabulary".into());
-    }
-    if model.contract.frontend.image_tokens.is_some() {
-        return Err("decision settings are incompatible with image_tokens contracts".into());
-    }
-    if model.contract.frontend.position_dimensions == 3 {
-        return Err("decision settings are incompatible with 3D position contracts".into());
     }
     Ok(())
 }
@@ -474,6 +460,16 @@ impl Bootstrap {
                 model.contract.has_text_output(),
             )?,
         };
+        if let Some(decision) = frontend.decision_settings() {
+            for &id in &decision.slot_token_ids {
+                if frontend.tokenizer().id_to_token(id).is_none() {
+                    return Err(format!(
+                        "decision slot_token_id {id} does not map to a tokenizer token"
+                    )
+                    .into());
+                }
+            }
+        }
         if frontend_settings
             .image
             .as_ref()

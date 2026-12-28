@@ -355,12 +355,13 @@ def _native_image_placeholder(snapshot, model, encoder):
 
 
 def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
-                    chat_template=None, overlay=None) -> dict[str, dict[str, str]]:
+                    chat_template=None, decision_template=None, overlay=None) -> dict[str, dict[str, str]]:
     """Collect verified frontend assets matching the prompt encoder.
 
     ``PROMPT_JINJA`` requires both ``tokenizer.json`` and a chat template (from
     ``chat_template`` or ``chat_template.jinja``). ``PROMPT_RAW_TEXT`` and native
     encoders require only ``tokenizer.json`` and reject chat template assets.
+    When ``decision_template`` is provided, it is bundled under ``"decision_template"``.
     """
     encoder = _resolve_prompt_encoder(prompt_encoder)
     if overlay is not None:
@@ -383,6 +384,13 @@ def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEnc
             raise TypeError("chat_template must be a path, asset mapping, or None")
     elif chat_template is not None:
         raise ValueError(f"prompt_encoder {encoder.name} does not accept a chat_template asset")
+    if decision_template is not None:
+        if isinstance(decision_template, (str, Path)):
+            assets["decision_template"] = verified_file_asset(decision_template)
+        elif isinstance(decision_template, Mapping):
+            assets["decision_template"] = dict(decision_template)
+        else:
+            raise TypeError("decision_template must be a path, asset mapping, or None")
     return assets
 
 
@@ -526,6 +534,7 @@ def decision_settings(
 
 def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSpec | None = None,
                      video_spec: VideoInputSpec | Mapping[str, Any] | None = None,
+                     decision_spec: Mapping[str, Any] | None = None,
                      preprocessor=None, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
                      overlay=None, encode_only: bool | None = None):
     """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
@@ -592,4 +601,10 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
         if image_spec is None:
             raise ValueError("video_spec requires image_spec")
         result["video"] = video_settings(video_spec)
+    if decision_spec is not None:
+        if image_spec is not None:
+            raise ValueError("decision_spec is incompatible with image_spec")
+        if effective_encode_only:
+            raise ValueError("decision_spec is incompatible with encode_only cores")
+        result["decision"] = decision_settings(**decision_spec)
     return result

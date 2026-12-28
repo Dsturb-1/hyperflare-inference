@@ -1688,22 +1688,6 @@ pub(crate) fn serving_metadata(
         ));
     }
     if let Some(decision) = frontend.decision.as_ref() {
-        if zero_kv {
-            return Err(super::invalid(
-                "decision settings are only supported for autoregressive text cores",
-            ));
-        }
-        if decision.max_slots == 0 {
-            return Err(super::invalid("decision max_slots must be positive"));
-        }
-        if decision.slot_token_ids.is_empty()
-            || decision.slot_token_ids.len() > decision.max_slots as usize
-        {
-            return Err(super::invalid(
-                "decision slot_token_ids must be nonempty and within max_slots",
-            ));
-        }
-        let mut seen_slots = std::collections::HashSet::with_capacity(decision.slot_token_ids.len());
         let vocab = contract
             .model_contract
             .as_ref()
@@ -1715,44 +1699,27 @@ pub(crate) fn serving_metadata(
                 c.vocabulary
             }
         });
-        for &slot_id in &decision.slot_token_ids {
-            if !seen_slots.insert(slot_id) {
-                return Err(super::invalid("decision slot_token_ids must be unique"));
-            }
-            if vocab > 0 && u64::from(slot_id) >= vocab {
-                return Err(super::invalid(
-                    "decision slot_token_id exceeds model vocabulary",
-                ));
-            }
-        }
-        if let Some(boundary_id) = decision.prefix_boundary_token_id
-            && input_vocab > 0
-            && u64::from(boundary_id) >= input_vocab
-        {
-            return Err(super::invalid(
-                "decision prefix_boundary_token_id exceeds model input vocabulary",
-            ));
-        }
-        if let Some(model_contract) = contract.model_contract.as_ref() {
-            if model_contract
-                .frontend
-                .as_ref()
-                .is_some_and(|f| f.image_tokens.is_some())
-            {
-                return Err(super::invalid(
-                    "decision settings are incompatible with image_tokens contracts",
-                ));
-            }
-            if model_contract
-                .frontend
-                .as_ref()
-                .is_some_and(|f| f.position_dimensions == 3)
-            {
-                return Err(super::invalid(
-                    "decision settings are incompatible with 3D position contracts",
-                ));
-            }
-        }
+        let has_image_tokens = contract
+            .model_contract
+            .as_ref()
+            .and_then(|c| c.frontend.as_ref())
+            .is_some_and(|f| f.image_tokens.is_some());
+        let position_dimensions = contract
+            .model_contract
+            .as_ref()
+            .and_then(|c| c.frontend.as_ref())
+            .map_or(0, |f| f.position_dimensions);
+        helios_core::runtime_core::validate_decision_settings(
+            decision.max_slots,
+            &decision.slot_token_ids,
+            decision.prefix_boundary_token_id,
+            zero_kv,
+            vocab,
+            input_vocab,
+            has_image_tokens,
+            position_dimensions,
+        )
+        .map_err(|error| super::invalid(error.to_string()))?;
     }
     let mut expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]

@@ -270,7 +270,7 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
         || prompt
             .conditioning
             .iter()
-            .any(|event| event.position as usize >= prompt.tokens.len())
+            .any(|event| !usize::try_from(event.position).is_ok_and(|pos| pos < prompt.tokens.len()))
         || (!config.contract.vision.enabled()
             && (!prompt.conditioned_inputs.is_empty()
                 || (!prompt.conditioning.is_empty()
