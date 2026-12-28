@@ -1820,6 +1820,25 @@ impl PreparedContract {
                         );
                     }
                 }
+                if matches!(
+                    input.source,
+                    ValueSource::PrefillSpanLeft | ValueSource::PrefillSpanRight
+                ) {
+                    if !(descriptor.kind.is_prefill() || descriptor.kind == GraphKind::Mixed) {
+                        return Err(
+                            "prefill span bindings belong only to prefill or mixed graphs".into(),
+                        );
+                    }
+                    if input.indexing != InputIndexing::PackedToken
+                        || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                        || !input.tensor.is_empty()
+                    {
+                        return Err(
+                            "prefill span bindings require packed_token int32 or int64 inputs without a tensor name"
+                                .into(),
+                        );
+                    }
+                }
                 let mut stride = 1;
                 if buffer
                     .shape
