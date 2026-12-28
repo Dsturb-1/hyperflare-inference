@@ -427,6 +427,10 @@ enum ValueSource {
   AUDIO_LENGTH = 52;
   // Shared leading prefix token count across all active items in an ENCODE batch.
   SHARED_PREFIX_LENGTH = 53;
+  // Per-token distance to the start of the enclosing atomic prefill span (0 outside spans).
+  PREFILL_SPAN_LEFT = 54;
+  // Per-token distance to the end of the enclosing atomic prefill span (0 outside spans).
+  PREFILL_SPAN_RIGHT = 55;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;

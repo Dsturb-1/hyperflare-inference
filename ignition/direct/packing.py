@@ -75,7 +75,20 @@ def pack(layout, step):
             elif source == p.PENDING_TOKEN: values = [request.pending_token]
             elif source == p.PROMPT_POSITION: values = np.repeat(np.arange(lane.start, lane.start + lane.tokens), width).tolist()
             elif source == p.IMAGE_FEATURE_INDEX: values = [-1] * lane.tokens
-            elif source in (p.IMAGE_LEFT_CONTEXT, p.IMAGE_RIGHT_CONTEXT): values = [0] * lane.tokens
+            elif source in (p.IMAGE_LEFT_CONTEXT, p.IMAGE_RIGHT_CONTEXT, p.PREFILL_SPAN_LEFT, p.PREFILL_SPAN_RIGHT):
+                spans = getattr(request, "spans", ())
+                values = [0] * lane.tokens
+                start, end = lane.start, lane.start + lane.tokens
+                for span_start, span_end in spans:
+                    if span_start < end and span_end > start:
+                        if span_start < start or span_end > end:
+                            raise ValueError("prefill splits an atomic prefill span")
+                        for pos in range(span_start, span_end):
+                            values[pos - start] = (
+                                pos - span_start
+                                if source in (p.IMAGE_LEFT_CONTEXT, p.PREFILL_SPAN_LEFT)
+                                else span_end - pos - 1
+                            )
             elif source in (p.LANGUAGE_INDEX, p.AUDIO_FEATURE_SLOT): values = [binding["padding"]]
             elif source == p.PAGE_TABLE:
                 shift = layout.page_views[name]

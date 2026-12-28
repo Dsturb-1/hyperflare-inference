@@ -172,6 +172,10 @@ impl Inputs {
                             | PromptLookaheadToken
                             | PromptAndPendingToken
                             | PromptPosition => binding.indexing == PackedToken,
+                            PrefillSpanLeft | PrefillSpanRight => {
+                                binding.indexing == PackedToken
+                                    && (graph.kind.is_prefill() || graph.kind == GraphKind::Mixed)
+                            }
                             ImageFeatureIndex
                             | ImageLeftContext
                             | ImageRightContext => {
@@ -966,7 +970,12 @@ impl Inputs {
                             );
                         }
                     }
-                    PromptPosition | ImageFeatureIndex | ImageLeftContext | ImageRightContext => {
+                    PromptPosition
+                    | ImageFeatureIndex
+                    | ImageLeftContext
+                    | ImageRightContext
+                    | PrefillSpanLeft
+                    | PrefillSpanRight => {
                         if !lane_kind.is_prefill() {
                             continue;
                         }
@@ -1010,11 +1019,19 @@ impl Inputs {
                                     .filter(|s| s.start < end && s.end > start)
                                 {
                                     if span.start < start || span.end > end {
-                                        return Err("prefill splits an atomic image span".into());
+                                        return Err(if matches!(
+                                            binding.source,
+                                            ImageLeftContext | ImageRightContext
+                                        ) {
+                                            "prefill splits an atomic image span"
+                                        } else {
+                                            "prefill splits an atomic prefill span"
+                                        }
+                                        .into());
                                     }
                                     for position in span.clone() {
                                         values[position - start] =
-                                            if binding.source == ImageLeftContext {
+                                            if matches!(binding.source, ImageLeftContext | PrefillSpanLeft) {
                                                 position - span.start
                                             } else {
                                                 span.end - position - 1
