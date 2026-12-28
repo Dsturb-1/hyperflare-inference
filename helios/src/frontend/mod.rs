@@ -1866,6 +1866,11 @@ impl Frontend {
         self.decision_template.is_some()
     }
 
+    /// Render and tokenize a batch of decision contexts with the bundled `"decision_template"`.
+    ///
+    /// Note: `constant_keys = &["label"]` assumes callers pre-flatten untrusted user inputs
+    /// (`state`, `instructions`, and option descriptions) to strings rather than passing raw
+    /// untrusted JSON objects that could contain a `"label"` key.
     pub fn render_decision_batch(
         &self,
         contexts: &[Map<String, Json>],
@@ -1879,6 +1884,7 @@ impl Frontend {
         let mut results = Vec::with_capacity(contexts.len());
         let mut cached_prefix: Option<(String, Vec<std::ops::Range<usize>>, Vec<u32>, bool, bool)> =
             None;
+        let mut scratch_offsets: Vec<(usize, usize)> = Vec::new();
         for context in contexts {
             let rendered = template
                 .render_with_trusted_keys(context, &[], &["labels", "label_list"], &["label"])
@@ -1955,7 +1961,7 @@ impl Frontend {
                             &self.encode_threads,
                         )?;
                         let mut p_ids = Vec::with_capacity(seg_ids.len() + 16);
-                        let mut p_offsets = Vec::with_capacity(seg_offsets.len() + 16);
+                        scratch_offsets.clear();
                         let mut p_cuts = Vec::new();
                         let mut p_dirty = Vec::new();
                         self.push_segment(
@@ -1965,7 +1971,7 @@ impl Frontend {
                             &seg_offsets,
                             0,
                             &mut p_ids,
-                            &mut p_offsets,
+                            &mut scratch_offsets,
                             Some(&mut p_cuts),
                             Some(&mut p_dirty),
                         )?;
@@ -1991,7 +1997,7 @@ impl Frontend {
                         &self.encode_threads,
                     )?;
                     let mut s_ids = Vec::with_capacity(seg_ids.len() + 16);
-                    let mut s_offsets = Vec::with_capacity(seg_offsets.len() + 16);
+                    scratch_offsets.clear();
                     let suffix_first_dirty = self.push_segment(
                         suffix_text,
                         &suffix_ordinary,
@@ -1999,7 +2005,7 @@ impl Frontend {
                         &seg_offsets,
                         0,
                         &mut s_ids,
-                        &mut s_offsets,
+                        &mut scratch_offsets,
                         None,
                         None,
                     )?;

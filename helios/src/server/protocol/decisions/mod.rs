@@ -1013,12 +1013,22 @@ fn prepare_template_questions(
                 if n != 2 {
                     return Err("noul question must define exactly 2 options".into());
                 }
+                let yes_opt = question
+                    .options
+                    .iter()
+                    .find(|opt| opt["value"] == Value::Bool(true))
+                    .ok_or("noul question is missing its true option")?;
+                let no_opt = question
+                    .options
+                    .iter()
+                    .find(|opt| opt["value"] == Value::Bool(false))
+                    .ok_or("noul question is missing its false option")?;
                 opts.push(json!({
                     "label": labels[0],
                     "name": "yes",
                     "description": format_template_option_description(
                         QuestionKind::Noul,
-                        &question.options[1]["description"],
+                        &yes_opt["description"],
                     ),
                 }));
                 opts.push(json!({
@@ -1026,7 +1036,7 @@ fn prepare_template_questions(
                     "name": "no",
                     "description": format_template_option_description(
                         QuestionKind::Noul,
-                        &question.options[0]["description"],
+                        &no_opt["description"],
                     ),
                 }));
                 vec![decision.slot_token_ids[1], decision.slot_token_ids[0]]

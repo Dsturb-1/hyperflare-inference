@@ -276,11 +276,11 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
                 || (!prompt.conditioning.is_empty()
                     && (prompt.data.spans.is_empty()
                         || prompt.conditioning.iter().any(|event| {
-                            !prompt
+                            prompt
                                 .data
                                 .spans
-                                .iter()
-                                .any(|span| span.start as u64 == event.position)
+                                .binary_search_by_key(&event.position, |span| span.start as u64)
+                                .is_err()
                         })))))
     {
         return Err("prompt, output limit, or inputs violate the prepared model contract".into());

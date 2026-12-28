@@ -501,7 +501,12 @@ def decision_settings(
     input_vocabulary: int | None = None,
     prefix_boundary_token_id: int | None = None,
 ) -> dict[str, Any]:
-    """Validate and normalize a recipe-declared `FrontendSettings.decision` payload."""
+    """Validate and normalize a recipe-declared `FrontendSettings.decision` payload.
+
+    Authoritative export and startup validation lives in
+    `helios_core::runtime_core::validate_decision_settings`, which also enforces
+    zero-KV, `image_tokens`, 3D-position, and `logprob_token_id_capacity` invariants.
+    """
     if type(has_template) is not bool:
         raise TypeError("decision has_template must be a bool")
     max_slots = _validate_positive_int(max_slots, "max_slots")

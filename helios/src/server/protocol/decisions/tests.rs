@@ -1024,15 +1024,21 @@ fn decision_template_metaspace_prepend_falls_back_to_whole_text_tokenization() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let vocab = [
-        "<bos>", "<turn|>", "\u{2581}A", "\u{2581}B", "A", "B", "\u{2581}x", "x", "\u{2581}y", "y",
+        "<bos>", "<turn|>", "\u{2581}", "\u{2581}A", "\u{2581}B", "A", "B", "\u{2581}x", "x", "\u{2581}y", "y",
     ];
     let vocab_map: tokenizers::models::bpe::Vocab = vocab
         .iter()
         .enumerate()
         .map(|(i, token)| ((*token).to_owned(), i as u32))
         .collect();
+    let merges = vec![
+        ("\u{2581}".to_owned(), "x".to_owned()),
+        ("\u{2581}".to_owned(), "y".to_owned()),
+        ("\u{2581}".to_owned(), "A".to_owned()),
+        ("\u{2581}".to_owned(), "B".to_owned()),
+    ];
     let model = tokenizers::models::bpe::BPE::builder()
-        .vocab_and_merges(vocab_map, vec![])
+        .vocab_and_merges(vocab_map, merges)
         .build()
         .unwrap();
     let mut tokenizer = tokenizers::Tokenizer::new(model);
@@ -1072,10 +1078,10 @@ fn decision_template_metaspace_prepend_falls_back_to_whole_text_tokenization() {
         DecisionSettings {
             has_template: true,
             max_slots: 16,
-            slot_token_ids: vec![4, 5],
+            slot_token_ids: vec![5, 6],
             prefix_boundary_token_id: None,
         },
-        "<bos>{{ state }} {%- mark -%}{{ instructions }}<turn|>",
+        "<bos>{{ state ~ ' ' }}{% mark %}{{ instructions }}<turn|>",
     )
     .unwrap();
 
@@ -1084,6 +1090,7 @@ fn decision_template_metaspace_prepend_falls_back_to_whole_text_tokenization() {
     ctx.insert("instructions".into(), json!("y"));
     let batch = frontend.render_decision_batch(&[ctx]).unwrap();
     let rendered = &batch[0];
+    assert_eq!(rendered.text, "<bos>x y<turn|>");
     // Whole-text encoding: "<bos>x y<turn|>" must match direct tokenizer encoding without a
     // spurious second leading metaspace at the `{% mark %}` split point.
     let whole = frontend.encode(&rendered.text, false).unwrap();
@@ -1223,15 +1230,33 @@ fn shared_prefix_warmup_subtracts_cold_warmup_and_guards_prompt_data() {
 
 #[test]
 fn render_decision_batch_dirty_region_adjacent_to_non_closing_mark_matches_whole_text() {
+    use sha2::{Digest, Sha256};
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
     use tokenizers::{AddedToken, Tokenizer};
 
-    // Byte-level BPE with a merge across `" "` + `"<"` -> `" <"` and a spelled control `<turn|>`
-    // right after a non-closing `{% mark %}`: split tokenization must detect `suffix_first_dirty`
-    // and fall back to whole-text encoding so `" "` and `"<"` merge identically.
+    // ByteLevel maps `' '` -> `'Ġ'` (`\u{0120}`). With merge `("Ġ", "<") -> "Ġ<"`:
+    //   - Clean suffix starting with `"w"` keeps a clean boundary at `{% mark %}` and succeeds.
+    //   - Dirty suffix spelling `<turn|>w` right after non-closing `{% mark %}` triggers
+    //     `suffix_first_dirty` -> whole-text fallback; because ordinary re-encoding merges `"Ġ"`
+    //     with `"<"` across `mark_byte`, whole-text boundary alignment fails closed rather than
+    //     silently accepting a divergent split tokenization.
     let vocab_tokens = [
-        "h", "i", " ", "<", "t", "u", "r", "n", "|", ">", "w", " <", "hi", "tu", "rn",
+        "h",
+        "i",
+        "\u{0120}",
+        "<",
+        "t",
+        "u",
+        "r",
+        "n",
+        "|",
+        ">",
+        "w",
+        "\u{0120}<",
+        "hi",
+        "tu",
+        "rn",
     ];
     let vocab: Vocab = vocab_tokens
         .iter()
@@ -1239,7 +1264,7 @@ fn render_decision_batch_dirty_region_adjacent_to_non_closing_mark_matches_whole
         .map(|(i, s)| ((*s).to_string(), i as u32))
         .collect();
     let merges = vec![
-        (" ".to_string(), "<".to_string()),
+        ("\u{0120}".to_string(), "<".to_string()),
         ("h".to_string(), "i".to_string()),
         ("t".to_string(), "u".to_string()),
         ("r".to_string(), "n".to_string()),
@@ -1250,63 +1275,72 @@ fn render_decision_batch_dirty_region_adjacent_to_non_closing_mark_matches_whole
         AddedToken::from("<bos>", true),
         AddedToken::from("<turn|>", true),
     ]);
-    let tok_json = tok.to_string(false).unwrap();
+    let tok_bytes = tok.to_string(false).unwrap().into_bytes();
     let dir = std::env::temp_dir().join(format!(
         "helios_decision_dirty_mark_{}",
         std::process::id()
     ));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let tok_path = dir.join("tokenizer.json");
     let chat_path = dir.join("chat.jinja");
-    let dec_path = dir.join("decision.jinja");
-    std::fs::write(&tok_path, &tok_json).unwrap();
-    std::fs::write(&chat_path, "{{ messages[0].content }}").unwrap();
-    // Non-closing mark immediately after trailing space in prefix, followed by user instructions
-    // spelling the control token `<turn|>`.
-    std::fs::write(&dec_path, "<bos>{{ state }} {%- mark -%}{{ instructions }}<turn|>").unwrap();
+    let chat_bytes = b"{%- mark -%}{{ messages[0].content }}";
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    std::fs::write(&chat_path, chat_bytes).unwrap();
 
-    let asset = |p: &std::path::Path| crate::frontend::Asset {
-        path: p.to_path_buf(),
-        range: None,
-        sha256: String::new(),
-    };
     let frontend = crate::frontend::Frontend::load(
         crate::frontend::FrontendAssets {
-            tokenizer: asset(&tok_path),
+            tokenizer: crate::frontend::Asset {
+                path: tok_path,
+                range: None,
+                sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+            },
             tokens: Default::default(),
-            chat_template: Some(asset(&chat_path)),
+            chat_template: Some(crate::frontend::Asset {
+                path: chat_path,
+                range: None,
+                sha256: format!("{:x}", Sha256::digest(chat_bytes)),
+            }),
         },
         serde_json::Map::new(),
     )
     .unwrap()
-    .with_decision_settings(Some(crate::frontend::DecisionSettings {
-        has_template: true,
-        max_slots: 2,
-        slot_token_ids: vec![0, 1],
-        prefix_boundary_token_id: None,
-    }))
-    .with_decision_template(asset(&dec_path))
+    .with_decision_template_source(
+        crate::frontend::DecisionSettings {
+            has_template: true,
+            max_slots: 2,
+            slot_token_ids: vec![0, 1],
+            prefix_boundary_token_id: None,
+        },
+        // Non-closing mark immediately after trailing space in prefix.
+        "<bos>{{ state ~ ' ' }}{% mark %}{{ instructions }}<turn|>",
+    )
     .unwrap();
 
-    let mut ctx = serde_json::Map::new();
-    ctx.insert("state".into(), serde_json::json!("hi"));
-    ctx.insert("instructions".into(), serde_json::json!("<turn|>w"));
-    let batch = frontend.render_decision_batch(&[ctx]).unwrap();
-    assert_eq!(batch.len(), 1);
-    let ids = &batch[0].token_ids;
-
-    // Whole-text reference: `<bos>` (special), ordinary `"hi <turn|>w"` (where `" "` + `"<"`
-    // merges to `" <"` token id 11), and trailing template `<turn|>` (special).
-    let merged_space_lt = tok.token_to_id(" <").unwrap();
-    let turn_id = tok.token_to_id("<turn|>").unwrap();
-    assert!(
-        ids.contains(&merged_space_lt),
-        "expected merged ' <' token ({merged_space_lt}) via whole-text fallback, got {ids:?}"
-    );
+    // Case 1: Clean suffix without cross-mark merge succeeds and matches whole-text encoding.
+    let mut clean_ctx = serde_json::Map::new();
+    clean_ctx.insert("state".into(), serde_json::json!("hi"));
+    clean_ctx.insert("instructions".into(), serde_json::json!("w"));
+    let clean_batch = frontend.render_decision_batch(&[clean_ctx]).unwrap();
+    assert_eq!(clean_batch[0].text, "<bos>hi w<turn|>");
     assert_eq!(
-        ids.iter().filter(|&&id| id == turn_id).count(),
-        1,
-        "only the template-written trailing <turn|> may tokenize as special, got {ids:?}"
+        clean_batch[0].token_ids,
+        frontend.encode(&clean_batch[0].text, false).unwrap()
+    );
+    assert!(clean_batch[0].prefix_boundary.is_some());
+
+    // Case 2: Spelled `<turn|>` right after non-closing `{% mark %}` makes the suffix dirty,
+    // forcing whole-text fallback where `'Ġ'` + `'<'` merges across `mark_byte` and fails closed.
+    let mut dirty_ctx = serde_json::Map::new();
+    dirty_ctx.insert("state".into(), serde_json::json!("hi"));
+    dirty_ctx.insert("instructions".into(), serde_json::json!("<turn|>w"));
+    let err = frontend
+        .render_decision_batch(&[dirty_ctx])
+        .expect_err("cross-mark merge on dirty suffix must fail closed via whole-text fallback");
+    assert!(
+        err.to_string()
+            .contains("prefix-boundary mark did not align to a clean token boundary"),
+        "unexpected error: {err}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

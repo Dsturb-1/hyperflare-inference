@@ -577,19 +577,12 @@ assistant boundary markers. Only `tokenizer.json`, the chat template (when requi
 and the optional `"decision_template"` Jinja asset (when `FrontendSettings.decision`
 field 8 declares `has_template = true`) are frontend payload assets (EOS/template
 tokens, image settings, decision metadata, and sampling defaults are typed Protobuf
-metadata; explicit request values win). When `FrontendSettings.decision`
+metadata; explicit request values win). `FrontendSettings.decision`
 (`DecisionSettings`: `has_template`, `max_slots`, unique `slot_token_ids` within
-`vocabulary`, and optional `prefix_boundary_token_id` within `input_vocabulary`) is
-present on an autoregressive text core (incompatible with `image_tokens` and 3D
-positions), `/v1/decisions` and `/v1/systemone` keep their existing HTTP schemas
-unchanged and render the decision template with a 7-key context (`state`,
-`question_type`, `instructions`, `options` of `{label, name, description}`, `labels`,
-`label_list`, `option_count`), treating core-declared slot labels (`labels`,
-`label_list`, `options[*].label`) as template-trusted constants while keeping all
-request fields ordinary. For binary `noul` questions, `slot_token_ids[0]` denotes
-the affirmative (`yes`/true) prompt slot and `slot_token_ids[1]` the negative
-(`no`/false) prompt slot, mapped back to `[p_false, p_true]` in the response. Per
+`vocabulary`, and optional non-whitespace added `prefix_boundary_token_id` within
+`input_vocabulary`) applies only to autoregressive text cores (incompatible with
+`image_tokens` and 3D positions); for `/v1/decisions` and `/v1/systemone` context
+keys, slot-to-response mapping, and HTTP validation, stops, observation, admission,
+status codes, and `/metrics`, see [the native inference APIs](../docs/api.md). Per
 [the core principles](../docs/core-principles.md), frontend identifiers never
-select scheduling, cache, text-graph packing, or completion policy. For HTTP
-validation, stops, observation, admission, status codes, and `/metrics`, see
-[the native inference APIs](../docs/api.md).
+select scheduling, cache, text-graph packing, or completion policy.
