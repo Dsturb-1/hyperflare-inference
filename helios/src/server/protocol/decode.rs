@@ -4464,6 +4464,7 @@ SOURCE: /[\s\S]+/
             template_encoding: TemplateEncoding::TokenSegments,
             image: None,
             video: None,
+            decision: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -5177,6 +5178,7 @@ SOURCE: /[\s\S]+/
             image_placeholder_token_id: None,
             image: None,
             video: None,
+            decision: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {

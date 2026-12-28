@@ -925,6 +925,7 @@ fn session_turn_reasoning_effort_overrides_the_declared_default() {
             image: None,
             #[cfg(feature = "images")]
             video: None,
+            decision: None,
         };
         let ds_frontend = Frontend::load_with_settings_unmarked(
             FrontendAssets {

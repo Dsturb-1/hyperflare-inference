@@ -47,6 +47,7 @@ pub(super) fn render(
     context: &Map<String, Json>,
     hints: &[(usize, usize)],
     defaults: &[&str],
+    constant_keys: &[&str],
 ) -> Result<RenderedTemplate> {
     let mut hint_texts = Vec::new();
     for &(message, count) in hints {
@@ -79,6 +80,9 @@ pub(super) fn render(
             .iter()
             .map(|s| match context.get(s) {
                 Some(value) if defaults.contains(&s.as_str()) => Value::constant(value),
+                Some(value) if !constant_keys.is_empty() => {
+                    Value::json_with_constant_keys(value, constant_keys)
+                }
                 Some(value) => Value::json(value),
                 None if s == "strftime_now" => Value::Builtin,
                 None => Value::Undefined,

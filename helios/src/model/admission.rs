@@ -263,8 +263,25 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
         || (prompt.max_new_tokens == 0 && !prompt.prompt_logprobs && !prompt.prefill_only)
         || (prompt.prefill_only && (prompt.max_new_tokens != 0 || prompt.prompt_logprobs))
         || prompt.max_new_tokens > i32::MAX as u32
+        || prompt
+            .conditioning
+            .windows(2)
+            .any(|pair| pair[0].position > pair[1].position)
+        || prompt
+            .conditioning
+            .iter()
+            .any(|event| event.position as usize >= prompt.tokens.len())
         || (!config.contract.vision.enabled()
-            && (!prompt.conditioned_inputs.is_empty() || !prompt.conditioning.is_empty()))
+            && (!prompt.conditioned_inputs.is_empty()
+                || (!prompt.conditioning.is_empty()
+                    && (prompt.data.spans.is_empty()
+                        || prompt.conditioning.iter().any(|event| {
+                            !prompt
+                                .data
+                                .spans
+                                .iter()
+                                .any(|span| span.start as u64 == event.position)
+                        })))))
     {
         return Err("prompt, output limit, or inputs violate the prepared model contract".into());
     }

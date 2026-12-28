@@ -1687,11 +1687,86 @@ pub(crate) fn serving_metadata(
             "raw text prompt encoding is only supported for diffusion or encode models",
         ));
     }
-    let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
+    if let Some(decision) = frontend.decision.as_ref() {
+        if zero_kv {
+            return Err(super::invalid(
+                "decision settings are only supported for autoregressive text cores",
+            ));
+        }
+        if decision.max_slots == 0 {
+            return Err(super::invalid("decision max_slots must be positive"));
+        }
+        if decision.slot_token_ids.is_empty()
+            || decision.slot_token_ids.len() > decision.max_slots as usize
+        {
+            return Err(super::invalid(
+                "decision slot_token_ids must be nonempty and within max_slots",
+            ));
+        }
+        let mut seen_slots = std::collections::HashSet::with_capacity(decision.slot_token_ids.len());
+        let vocab = contract
+            .model_contract
+            .as_ref()
+            .map_or(0u64, |c| c.vocabulary);
+        let input_vocab = contract.model_contract.as_ref().map_or(0u64, |c| {
+            if c.input_vocabulary > 0 {
+                c.input_vocabulary
+            } else {
+                c.vocabulary
+            }
+        });
+        for &slot_id in &decision.slot_token_ids {
+            if !seen_slots.insert(slot_id) {
+                return Err(super::invalid("decision slot_token_ids must be unique"));
+            }
+            if vocab > 0 && u64::from(slot_id) >= vocab {
+                return Err(super::invalid(
+                    "decision slot_token_id exceeds model vocabulary",
+                ));
+            }
+        }
+        if let Some(boundary_id) = decision.prefix_boundary_token_id
+            && input_vocab > 0
+            && u64::from(boundary_id) >= input_vocab
+        {
+            return Err(super::invalid(
+                "decision prefix_boundary_token_id exceeds model input vocabulary",
+            ));
+        }
+        if let Some(model_contract) = contract.model_contract.as_ref() {
+            if model_contract
+                .frontend
+                .as_ref()
+                .is_some_and(|f| f.image_tokens.is_some())
+            {
+                return Err(super::invalid(
+                    "decision settings are incompatible with image_tokens contracts",
+                ));
+            }
+            if model_contract
+                .frontend
+                .as_ref()
+                .is_some_and(|f| f.position_dimensions == 3)
+            {
+                return Err(super::invalid(
+                    "decision settings are incompatible with 3D position contracts",
+                ));
+            }
+        }
+    }
+    let mut expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]
     } else {
         vec!["tokenizer"]
     };
+    if frontend
+        .decision
+        .as_ref()
+        .is_some_and(|decision| decision.has_template)
+    {
+        expected.push("decision_template");
+        expected.sort();
+    }
     let assets = assets
         .as_object()
         .ok_or_else(|| super::invalid("serving assets must be an object"))?;

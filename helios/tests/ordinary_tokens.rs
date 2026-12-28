@@ -501,6 +501,7 @@ fn check_native(
             template_encoding: Default::default(),
             image: None,
             video: None,
+            decision: None,
         },
     )
     .unwrap();

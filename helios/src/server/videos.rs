@@ -2142,6 +2142,7 @@ mod tests {
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: None,
             video: None,
+            decision: None,
         };
         let frontend = crate::frontend::Frontend::load_with_settings(
             crate::frontend::FrontendAssets {

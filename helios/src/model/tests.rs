@@ -4079,3 +4079,85 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
         );
     }
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn validate_prompt_enforces_conditioning_ordering_bounds_and_span_alignment() {
+    let mut cfg = config();
+    assert!(!cfg.contract.vision.enabled());
+    let tokens = vec![7u32; 8];
+    let ev = |pos: u64| crate::cache::ConditioningEvent {
+        position: pos,
+        identity: [0x5a; 32],
+    };
+    let make_prompt = |conditioning: Vec<crate::cache::ConditioningEvent>,
+                       spans: Vec<std::ops::Range<usize>>| crate::server::Prompt {
+        tokens: tokens.clone(),
+        message_boundaries: Vec::new(),
+        data: PromptData {
+            positions: (0..tokens.len() as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; tokens.len()],
+            spans,
+            ..Default::default()
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 1,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: false,
+        cache_salt: None,
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: false,
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+        cache_write_policy: Default::default(),
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
+    };
+
+    // Valid aligned text-only span conditioning passes.
+    crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0), ev(4)], vec![0..4, 4..8]))
+        .unwrap();
+    // Unanchored conditioning without spans fails.
+    assert!(crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0)], vec![])).is_err());
+    // Misaligned conditioning position (not matching any span.start) fails on text-only cores.
+    assert!(
+        crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(2)], vec![0..4, 4..8]))
+            .is_err()
+    );
+    // Out-of-order conditioning events fail.
+    assert!(
+        crate::model::admission::validate_prompt(
+            &cfg,
+            &make_prompt(vec![ev(4), ev(0)], vec![0..4, 4..8])
+        )
+        .is_err()
+    );
+    // Out-of-bounds conditioning position fails.
+    assert!(
+        crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(8)], vec![0..4, 4..8]))
+            .is_err()
+    );
+    // Vision cores accept valid ordered in-bounds conditioning without text spans, but still
+    // reject out-of-bounds or unordered events.
+    cfg.contract.vision = VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 4,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![4],
+        patch_features: 0,
+    };
+    crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(0), ev(3)], vec![])).unwrap();
+    assert!(crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(3), ev(1)], vec![])).is_err());
+    assert!(crate::model::admission::validate_prompt(&cfg, &make_prompt(vec![ev(8)], vec![])).is_err());
+}

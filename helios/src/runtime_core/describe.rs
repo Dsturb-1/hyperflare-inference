@@ -673,6 +673,14 @@ pub(super) fn vision_json(
             },
         });
     }
+    if let Some(decision) = settings.decision.as_ref() {
+        value["decision"] = json!({
+            "has_template": decision.has_template,
+            "max_slots": decision.max_slots,
+            "slot_token_count": decision.slot_token_ids.len(),
+            "prefix_boundary_token_id": decision.prefix_boundary_token_id,
+        });
+    }
     value
 }
 
@@ -1525,6 +1533,7 @@ mod tests {
             prompt_encoder: wire::PromptEncoder::DeepseekV41 as i32,
             image_placeholder_token_id: Some(7),
             video: None,
+            decision: None,
         };
         let disabled = wire::VisionCapacity {
             feature_slots: 0,

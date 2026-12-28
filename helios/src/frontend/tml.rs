@@ -820,6 +820,7 @@ mod tests {
                 image_placeholder_token_id: None,
                 image: None,
                 video: None,
+                decision: None,
             },
         )
         .unwrap();

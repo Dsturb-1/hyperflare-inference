@@ -3074,6 +3074,7 @@ mod tests {
                         max_pixels: 12845056,
                         framing: rwire::VideoFramingKind::TimestampedBracketedVideoFraming as i32,
                     }),
+                    decision: None,
                 },
                 rwire::DefaultSamplingParameters {
                     seed: Some(0),
@@ -3108,6 +3109,7 @@ mod tests {
                     prompt_encoder: rwire::PromptEncoder::DeepseekV41 as i32,
                     image_placeholder_token_id: None,
                     video: None,
+                    decision: None,
                 },
                 rwire::DefaultSamplingParameters {
                     seed: Some(42),

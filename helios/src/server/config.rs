@@ -56,11 +56,18 @@ fn load_frontend_inner(
         frontend_settings.prompt_encoder,
         crate::frontend::PromptEncoder::Jinja
     );
-    let expected = if jinja {
-        &["tokenizer", "chat_template"][..]
+    let has_decision_template = frontend_settings
+        .decision
+        .as_ref()
+        .is_some_and(|decision| decision.has_template);
+    let mut expected: Vec<&str> = if jinja {
+        vec!["tokenizer", "chat_template"]
     } else {
-        &["tokenizer"][..]
+        vec!["tokenizer"]
     };
+    if has_decision_template {
+        expected.push("decision_template");
+    }
     if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
         return Err(
             format!("runtime assets must contain exactly {}", expected.join(" and ")).into(),
@@ -110,6 +117,11 @@ fn load_frontend_inner(
     } else {
         Frontend::load_with_settings_unmarked(assets, defaults, frontend_settings)?
     };
+    let frontend = if has_decision_template {
+        frontend.with_decision_template(asset("decision_template")?)?
+    } else {
+        frontend
+    };
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
     let frontend = frontend
         .with_controls(declared)
@@ -118,6 +130,49 @@ fn load_frontend_inner(
     frontend.prepare_token_bytes()?;
     let _ = frontend.reasoning_effort_vocabulary();
     Ok(frontend)
+}
+
+fn validate_decision_settings(
+    model: &ModelConfig,
+    decision: &crate::frontend::DecisionSettings,
+) -> Result<()> {
+    if model.contract.is_zero_kv() {
+        return Err("decision settings are only supported for autoregressive text cores".into());
+    }
+    if model.logprob_token_id_capacity == 0 {
+        return Err(
+            "decision settings require a model core with logprob_token_id_capacity > 0".into(),
+        );
+    }
+    if decision.max_slots == 0 {
+        return Err("decision max_slots must be positive".into());
+    }
+    if decision.slot_token_ids.is_empty()
+        || decision.slot_token_ids.len() > decision.max_slots as usize
+    {
+        return Err("decision slot_token_ids must be nonempty and within max_slots".into());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(decision.slot_token_ids.len());
+    for &id in &decision.slot_token_ids {
+        if !seen.insert(id) {
+            return Err("decision slot_token_ids must be unique".into());
+        }
+        if id as usize >= model.contract.vocabulary {
+            return Err("decision slot_token_id exceeds model vocabulary".into());
+        }
+    }
+    if let Some(boundary_id) = decision.prefix_boundary_token_id
+        && boundary_id as usize >= model.contract.input_vocabulary
+    {
+        return Err("decision prefix_boundary_token_id exceeds model input vocabulary".into());
+    }
+    if model.contract.frontend.image_tokens.is_some() {
+        return Err("decision settings are incompatible with image_tokens contracts".into());
+    }
+    if model.contract.frontend.position_dimensions == 3 {
+        return Err("decision settings are incompatible with 3D position contracts".into());
+    }
+    Ok(())
 }
 
 /// Pre-load the tokenizer and chat template from prepared server config on a background CPU thread.
@@ -397,6 +452,9 @@ impl Bootstrap {
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
+        if let Some(decision) = frontend_settings.decision.as_ref() {
+            validate_decision_settings(&model, decision)?;
+        }
         if let Some(value) = object
             .get("core_parameter_defaults")
             .filter(|value| !value.is_null())
@@ -2976,5 +3034,57 @@ mod tests {
             .video_feature_token = None;
         assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
         assert_eq!(proc.cached_glm_markers(), Some(cached));
+    }
+
+    #[test]
+    fn validate_decision_settings_rejects_invalid_and_incompatible_cores() {
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.logprob_token_id_capacity = 128;
+        let valid = crate::frontend::DecisionSettings {
+            has_template: true,
+            max_slots: 256,
+            slot_token_ids: vec![1, 2, 3],
+            prefix_boundary_token_id: Some(4),
+        };
+        validate_decision_settings(&model, &valid).unwrap();
+
+        // Zero max_slots, empty/duplicate/OOV slot_token_ids, OOV prefix_boundary_token_id.
+        let mut bad = valid.clone();
+        bad.max_slots = 0;
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.slot_token_ids.clear();
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.slot_token_ids = vec![1, 1];
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.slot_token_ids = vec![model.contract.vocabulary as u32];
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        let mut bad = valid.clone();
+        bad.prefix_boundary_token_id = Some(model.contract.input_vocabulary as u32);
+        assert!(validate_decision_settings(&model, &bad).is_err());
+
+        // Incompatible core contracts: logprob_token_id_capacity == 0, image_tokens, 3D positions.
+        let mut no_lp = model.clone();
+        no_lp.logprob_token_id_capacity = 0;
+        assert!(validate_decision_settings(&no_lp, &valid).is_err());
+
+        let mut with_img = model.clone();
+        with_img.contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+            feature_token: 10,
+            span: None,
+            video_feature_token: None,
+        });
+        assert!(validate_decision_settings(&with_img, &valid).is_err());
+
+        let mut pos3d = model.clone();
+        pos3d.contract.frontend.position_dimensions = 3;
+        assert!(validate_decision_settings(&pos3d, &valid).is_err());
     }
 }

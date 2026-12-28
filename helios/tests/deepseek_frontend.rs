@@ -39,6 +39,7 @@ fn numeric_effort_matches_python_reference_bytes_and_checkpoint_token_ids() {
             template_encoding: Default::default(),
             image: None,
             video: None,
+            decision: None,
         },
     )
     .unwrap();
@@ -75,6 +76,7 @@ fn official_encoder_renders_and_initializes_native_output_state() {
         template_encoding: Default::default(),
         image: None,
         video: None,
+        decision: None,
     };
     let frontend = Frontend::load_with_settings(
         FrontendAssets {

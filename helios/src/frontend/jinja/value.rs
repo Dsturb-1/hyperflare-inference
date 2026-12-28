@@ -87,6 +87,33 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Like `json()`, except nested object properties whose key is listed in `constant_keys`
+    /// render as trusted template text (`constant`) while sibling properties remain ordinary.
+    pub fn json_with_constant_keys(value: &'a Json, constant_keys: &[&str]) -> Self {
+        match value {
+            Json::Array(items) => Self::list(
+                items
+                    .iter()
+                    .map(|item| Self::json_with_constant_keys(item, constant_keys))
+                    .collect(),
+            ),
+            Json::Object(items) => Self::Map(Rc::new(
+                items
+                    .iter()
+                    .map(|(key, item)| {
+                        let rendered = if constant_keys.contains(&key.as_str()) {
+                            Self::constant(item)
+                        } else {
+                            Self::json_with_constant_keys(item, constant_keys)
+                        };
+                        (Self::Str(key), rendered)
+                    })
+                    .collect(),
+            )),
+            _ => Self::json(value),
+        }
+    }
+
     pub fn owned(value: Json) -> Self {
         match value {
             Json::Null => Self::None,

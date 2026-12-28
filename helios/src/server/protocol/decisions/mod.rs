@@ -18,11 +18,30 @@ use axum::{
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuestionKind {
+    Noul,
+    Choice,
+    Score,
+}
+
+impl QuestionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Noul => "noul",
+            Self::Choice => "choice",
+            Self::Score => "score",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Question {
+    kind: QuestionKind,
     instructions: Value,
     options: Vec<Value>,
 }
@@ -83,7 +102,7 @@ fn parse_systemone(
             ));
         }
         let criteria = &value["criteria"];
-        let options = match value["type"].as_str() {
+        let (kind, options) = match value["type"].as_str() {
             Some("noul") => {
                 if !criteria.is_null()
                     && !criteria.as_object().is_some_and(|map| {
@@ -92,20 +111,26 @@ fn parse_systemone(
                 {
                     return Err(invalid("noul criteria must define false and true"));
                 }
-                ["false", "true"]
-                    .into_iter()
-                    .map(|name| json!({"value":name == "true","description":criteria[name]}))
-                    .collect()
+                (
+                    QuestionKind::Noul,
+                    ["false", "true"]
+                        .into_iter()
+                        .map(|name| json!({"value":name == "true","description":criteria[name]}))
+                        .collect(),
+                )
             }
             Some("choice") => {
                 let criteria = criteria
                     .as_object()
                     .filter(|map| (1..=128).contains(&map.len()))
                     .ok_or_else(|| invalid("choice requires 1 through 128 named criteria"))?;
-                criteria
-                    .iter()
-                    .map(|(name, value)| json!({"value":name,"description":value}))
-                    .collect()
+                (
+                    QuestionKind::Choice,
+                    criteria
+                        .iter()
+                        .map(|(name, value)| json!({"value":name,"description":value}))
+                        .collect(),
+                )
             }
             Some("score") => {
                 let criteria = criteria
@@ -115,15 +140,19 @@ fn parse_systemone(
                 if criteria.iter().any(Value::is_null) {
                     return Err(invalid("score levels cannot be null"));
                 }
-                criteria
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| json!({"value":index,"description":value}))
-                    .collect()
+                (
+                    QuestionKind::Score,
+                    criteria
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| json!({"value":index,"description":value}))
+                        .collect(),
+                )
             }
             _ => return Err(invalid("question type must be noul, choice or score")),
         };
         let question = Question {
+            kind,
             instructions,
             options,
         };
@@ -716,6 +745,438 @@ fn label_id(
     Ok(Some(id))
 }
 
+fn render_state_value(value: &Value, strip: bool) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => {
+            if strip {
+                text.trim().to_owned()
+            } else {
+                text.clone()
+            }
+        }
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    }
+}
+
+fn format_template_option_description(kind: QuestionKind, value: &Value) -> Value {
+    match (kind, value) {
+        (_, Value::Null) => Value::Null,
+        (QuestionKind::Score, Value::Object(map))
+            if map.len() == 2 && map.contains_key("label") && map.contains_key("description") =>
+        {
+            let label = render_state_value(&map["label"], true);
+            let desc = render_state_value(&map["description"], true);
+            if desc.is_empty() {
+                Value::String(label)
+            } else {
+                Value::String(format!("{label} - {desc}"))
+            }
+        }
+        (_, other) => Value::String(render_state_value(other, true)),
+    }
+}
+
+/// Build the two contiguous atomic spans `[0..prefix_len)` and `[prefix_len..total_len)`.
+/// Fails closed if either span exceeds `prefill_chunk_size` so a bidirectional block is never
+/// silently split into causal sub-blocks.
+pub(crate) fn partition_prefix_boundary_spans(
+    prefix_len: usize,
+    total_len: usize,
+    prefill_chunk_size: usize,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    if prefix_len == 0 || prefix_len >= total_len {
+        return Err("decision prefix boundary must leave nonempty prefix and suffix".into());
+    }
+    let spans = vec![0..prefix_len, prefix_len..total_len];
+    if spans.iter().any(|span| span.len() > prefill_chunk_size) {
+        return Err(
+            "decision atomic prefill span exceeds configured prefill_chunk_size; refusing silent span split"
+                .into(),
+        );
+    }
+    Ok(spans)
+}
+
+pub(crate) fn compute_prefix_boundary_spans(
+    tokens: &[u32],
+    boundary_token_id: u32,
+    prefill_chunk_size: usize,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    let mut matches = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &tok)| (tok == boundary_token_id).then_some(idx));
+    let boundary = matches
+        .next()
+        .ok_or("decision prompt is missing its declared prefix_boundary_token_id")?;
+    if matches.next().is_some() {
+        return Err("decision prompt contains multiple prefix_boundary_token_id markers".into());
+    }
+    partition_prefix_boundary_spans(boundary + 1, tokens.len(), prefill_chunk_size)
+}
+
+fn prefix_conditioning_event(
+    prefix_tokens: &[u32],
+    spans: &[std::ops::Range<usize>],
+) -> crate::cache::ConditioningEvent {
+    let prefix_len = prefix_tokens.len();
+    let mut prefix_hasher = Sha256::new();
+    prefix_hasher.update(b"decision-span-prefix-v1:");
+    prefix_hasher.update((prefix_len as u64).to_le_bytes());
+    for span in spans.iter().filter(|s| s.end <= prefix_len) {
+        prefix_hasher.update((span.start as u64).to_le_bytes());
+        prefix_hasher.update((span.end as u64).to_le_bytes());
+    }
+    for &tok in prefix_tokens {
+        prefix_hasher.update(tok.to_le_bytes());
+    }
+    crate::cache::ConditioningEvent {
+        position: 0,
+        identity: prefix_hasher.finalize().into(),
+    }
+}
+
+fn suffix_conditioning_event(
+    suffix_tokens: &[u32],
+    prefix_len: usize,
+    spans: &[std::ops::Range<usize>],
+) -> crate::cache::ConditioningEvent {
+    let mut suffix_hasher = Sha256::new();
+    suffix_hasher.update(b"decision-span-suffix-v1:");
+    suffix_hasher.update((suffix_tokens.len() as u64).to_le_bytes());
+    for span in spans.iter().filter(|s| s.start >= prefix_len) {
+        suffix_hasher.update((span.start as u64).to_le_bytes());
+        suffix_hasher.update((span.end as u64).to_le_bytes());
+    }
+    for &tok in suffix_tokens {
+        suffix_hasher.update(tok.to_le_bytes());
+    }
+    crate::cache::ConditioningEvent {
+        position: prefix_len as u64,
+        identity: suffix_hasher.finalize().into(),
+    }
+}
+
+fn span_conditioning(
+    tokens: &[u32],
+    prefix_len: usize,
+    spans: &[std::ops::Range<usize>],
+) -> Vec<crate::cache::ConditioningEvent> {
+    vec![
+        prefix_conditioning_event(&tokens[..prefix_len], spans),
+        suffix_conditioning_event(&tokens[prefix_len..], prefix_len, spans),
+    ]
+}
+
+fn should_use_single_pass_decision(
+    question_count: usize,
+    total_tokens: usize,
+    prefill_chunk_size: usize,
+    span_count: usize,
+) -> bool {
+    question_count == 1 && span_count == 2 && total_tokens <= prefill_chunk_size
+}
+
+/// Compare cache identity bitwise, including signed zeros.
+fn core_parameters_match(
+    left: &crate::model::CoreParameters,
+    right: &crate::model::CoreParameters,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|((lk, lv), (rk, rv))| lk == rk && lv.to_bits() == rv.to_bits())
+}
+
+/// Anchor only a complete text span whose cache identity is shared by every question.
+/// Without checkpoint writes, scoring the first question is still the fallback.
+fn derive_shared_prefix_warmup(prompts: &[Prompt]) -> Option<Prompt> {
+    if prompts.len() < 2 {
+        return None;
+    }
+    let first = &prompts[0];
+    let prefix_len = first.data.spans.first()?.end;
+    let prefix = first.tokens.get(..prefix_len)?;
+    let prefix_event = *first.conditioning.first()?;
+    if prefix.is_empty()
+        || prefix_event.position != 0
+        || !first.cache_write_policy.allows_gpu_checkpoints()
+    {
+        return None;
+    }
+    for prompt in prompts {
+        let [start, suffix] = prompt.conditioning.as_slice() else {
+            return None;
+        };
+        if !prompt.preserve_message_anchor
+            || !prompt.conditioned_inputs.is_empty()
+            || !prompt.data.positions.is_empty()
+            || !prompt.data.vision_token_indices.is_empty()
+            || prompt.tokens.len() <= prefix_len
+            || !prompt.tokens.starts_with(prefix)
+            || prompt.data.spans != [0..prefix_len, prefix_len..prompt.tokens.len()]
+            || prompt.message_boundaries != [prefix_len]
+            || *start != prefix_event
+            || suffix.position != prefix_len as u64
+            || !core_parameters_match(&prompt.core_parameters, &first.core_parameters)
+            || prompt.cache_salt != first.cache_salt
+            || prompt.cache_write_policy != first.cache_write_policy
+        {
+            return None;
+        }
+    }
+    let mut anchor = first.clone();
+    anchor.tokens.truncate(prefix_len);
+    anchor.data.spans.truncate(1);
+    anchor.conditioning.truncate(1);
+    anchor.message_boundaries.clear();
+    anchor.max_new_tokens = 0;
+    anchor.prefill_only = true;
+    anchor.logprobs = false;
+    anchor.logprob_token_ids.clear();
+    Some(anchor)
+}
+
+fn prepare_template_questions(
+    state: &HttpState,
+    config: &crate::model::ModelConfig,
+    decision: &crate::frontend::DecisionSettings,
+    input: &Value,
+    questions: &[Question],
+) -> Result<Vec<Prompt>> {
+    if decision.slot_token_ids.is_empty() {
+        return Err("core decision settings declare no slot_token_ids".into());
+    }
+    if decision.slot_token_ids.len() > decision.max_slots as usize {
+        return Err("core decision slot_token_ids exceed declared max_slots".into());
+    }
+    let max_needed = questions
+        .iter()
+        .map(|q| q.options.len())
+        .max()
+        .unwrap_or(0);
+    if max_needed > decision.max_slots as usize {
+        return Err("question option count exceeds core decision max_slots".into());
+    }
+    if max_needed > decision.slot_token_ids.len() {
+        return Err("question option count exceeds core decision slot_token_ids".into());
+    }
+    if max_needed > config.logprob_token_id_capacity {
+        return Err("question exceeds this core's requested-ID capacity".into());
+    }
+    let mut slot_labels = Vec::with_capacity(max_needed);
+    for &id in &decision.slot_token_ids[..max_needed] {
+        if id as usize >= config.contract.vocabulary {
+            return Err("core decision slot_token_id exceeds model vocabulary".into());
+        }
+        slot_labels.push(state.frontend.decode(&[id], false)?);
+    }
+
+    let mut state_text = Some(render_state_value(input, false));
+    let mut contexts = Vec::with_capacity(questions.len());
+    let mut requested_ids = Vec::with_capacity(questions.len());
+    let last_index = questions.len().saturating_sub(1);
+    for (q_idx, question) in questions.iter().enumerate() {
+        let n = question.options.len();
+        let labels = &slot_labels[..n];
+        let mut opts = Vec::with_capacity(n);
+        let ids: Vec<u32> = match question.kind {
+            QuestionKind::Noul => {
+                // Wire convention documented in `DecisionSettings.slot_token_ids`:
+                // slot 0 renders "yes" (true) and slot 1 renders "no" (false); request
+                // `[slot_1, slot_0]` so `probabilities()` returns `[p_false, p_true]`.
+                if n != 2 {
+                    return Err("noul question must define exactly 2 options".into());
+                }
+                opts.push(json!({
+                    "label": labels[0],
+                    "name": "yes",
+                    "description": format_template_option_description(
+                        QuestionKind::Noul,
+                        &question.options[1]["description"],
+                    ),
+                }));
+                opts.push(json!({
+                    "label": labels[1],
+                    "name": "no",
+                    "description": format_template_option_description(
+                        QuestionKind::Noul,
+                        &question.options[0]["description"],
+                    ),
+                }));
+                vec![decision.slot_token_ids[1], decision.slot_token_ids[0]]
+            }
+            QuestionKind::Choice => {
+                for (index, option) in question.options.iter().enumerate() {
+                    let name = match &option["value"] {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    opts.push(json!({
+                        "label": labels[index],
+                        "name": name,
+                        "description": format_template_option_description(
+                            QuestionKind::Choice,
+                            &option["description"],
+                        ),
+                    }));
+                }
+                decision.slot_token_ids[..n].to_vec()
+            }
+            QuestionKind::Score => {
+                for (index, option) in question.options.iter().enumerate() {
+                    opts.push(json!({
+                        "label": labels[index],
+                        "name": format!("level {index}"),
+                        "description": format_template_option_description(
+                            QuestionKind::Score,
+                            &option["description"],
+                        ),
+                    }));
+                }
+                decision.slot_token_ids[..n].to_vec()
+            }
+        };
+        let state_for_ctx = if q_idx == last_index {
+            state_text.take().unwrap_or_default()
+        } else {
+            state_text.as_ref().cloned().unwrap_or_default()
+        };
+        let mut ctx = Map::new();
+        ctx.insert("state".into(), Value::String(state_for_ctx));
+        ctx.insert(
+            "question_type".into(),
+            Value::String(question.kind.as_str().into()),
+        );
+        ctx.insert(
+            "instructions".into(),
+            Value::String(render_state_value(&question.instructions, true)),
+        );
+        ctx.insert("options".into(), Value::Array(opts));
+        ctx.insert(
+            "labels".into(),
+            Value::Array(labels.iter().cloned().map(Value::String).collect()),
+        );
+        ctx.insert("label_list".into(), Value::String(labels.join(", ")));
+        ctx.insert("option_count".into(), json!(n));
+        contexts.push(ctx);
+        requested_ids.push(ids);
+    }
+
+    let rendered_batch = state.frontend.render_decision_batch(&contexts)?;
+    let core_parameters = config
+        .contract
+        .resolve_core_parameters(&Default::default())?;
+    let mut prompts: Vec<Prompt> = Vec::with_capacity(rendered_batch.len());
+    // Cache prefix SHA-256 across questions sharing the same prefix tokens and prefix spans
+    // so multi-question batches over large states hash the shared prefix only once.
+    let mut cached_prefix_hash: Option<(
+        usize,
+        Vec<std::ops::Range<usize>>,
+        crate::cache::ConditioningEvent,
+    )> = None;
+    for (rendered, ids) in rendered_batch.into_iter().zip(requested_ids) {
+        let boundary_spans = match rendered.prefix_boundary {
+            Some(boundary) => Some((
+                boundary,
+                partition_prefix_boundary_spans(
+                    boundary,
+                    rendered.token_ids.len(),
+                    config.limits.prefill_chunk_size,
+                )?,
+            )),
+            None => match decision.prefix_boundary_token_id {
+                Some(boundary_id) => {
+                    let spans = compute_prefix_boundary_spans(
+                        &rendered.token_ids,
+                        boundary_id,
+                        config.limits.prefill_chunk_size,
+                    )?;
+                    Some((spans[0].end, spans))
+                }
+                None => None,
+            },
+        };
+        let mut data = crate::model::PromptData::default();
+        let mut message_boundaries = Vec::new();
+        let mut conditioning = Vec::new();
+        let mut preserve_message_anchor = false;
+        if let Some((boundary, spans)) = boundary_spans {
+            let single_pass = should_use_single_pass_decision(
+                questions.len(),
+                rendered.token_ids.len(),
+                config.limits.prefill_chunk_size,
+                spans.len(),
+            );
+            if !single_pass {
+                message_boundaries = spans
+                    .iter()
+                    .map(|span| span.end)
+                    .filter(|&end| end < rendered.token_ids.len())
+                    .collect();
+                preserve_message_anchor = !message_boundaries.is_empty();
+            }
+            let prefix_spans: Vec<std::ops::Range<usize>> = spans
+                .iter()
+                .filter(|s| s.end <= boundary)
+                .cloned()
+                .collect();
+            let prefix_event = match (&cached_prefix_hash, prompts.first()) {
+                (Some((prev_len, prev_spans, prev_event)), Some(first_prompt))
+                    if *prev_len == boundary
+                        && *prev_spans == prefix_spans
+                        && first_prompt.tokens.get(..boundary)
+                            == rendered.token_ids.get(..boundary) =>
+                {
+                    *prev_event
+                }
+                _ => {
+                    let event =
+                        prefix_conditioning_event(&rendered.token_ids[..boundary], &spans);
+                    cached_prefix_hash = Some((boundary, prefix_spans, event));
+                    event
+                }
+            };
+            let suffix_event =
+                suffix_conditioning_event(&rendered.token_ids[boundary..], boundary, &spans);
+            conditioning = vec![prefix_event, suffix_event];
+            data.spans = spans;
+        }
+        let prompt = Prompt {
+            tokens: rendered.token_ids,
+            message_boundaries,
+            data,
+            conditioned_inputs: Vec::new(),
+            conditioning,
+            sampling: config.sampling_defaults.clone(),
+            core_parameters: core_parameters.clone(),
+            max_new_tokens: 1,
+            reasoning_cut: None,
+            stop_sequences: Vec::new(),
+            stop_strings: Vec::new(),
+            grammar: None,
+            tml_guard: None,
+            ignore_eos: true,
+            cache_salt: None,
+            cache_write_policy: Default::default(),
+            logprobs: true,
+            logprob_token_ids: ids,
+            prompt_logprobs: false,
+            prefill_only: false,
+            preserve_message_anchor,
+            defer_uneconomical_anchor: false,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
+        };
+        crate::model::admission::validate_prompt(config, &prompt)?;
+        prompts.push(prompt);
+    }
+    Ok(prompts)
+}
+
 fn prepare_questions(
     state: &HttpState,
     input: &Value,
@@ -729,6 +1190,14 @@ fn prepare_questions(
     }
     if !assets.is_empty() && state.images.is_none() {
         return Err("image assets require a vision model core".into());
+    }
+    if state.frontend.has_decision_template()
+        && let Some(decision) = state.frontend.decision_settings()
+    {
+        if !assets.is_empty() {
+            return Err("image assets are not supported by template-driven decision cores".into());
+        }
+        return prepare_template_questions(state, config, decision, input, questions);
     }
     let options = json!({"enable_thinking":false,"add_generation_prompt":true})
         .as_object()
@@ -806,7 +1275,7 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_cached(
+            let mut prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),
                 grammar,
@@ -825,6 +1294,27 @@ fn prepare_questions(
                     "decision scoring requires a nonthinking assistant generation prompt".into(),
                 );
             }
+            if let Some(decision) = state.frontend.decision_settings()
+                && let Some(boundary_id) = decision.prefix_boundary_token_id
+            {
+                if !prepared.prompt.data.spans.is_empty() {
+                    return Err(
+                        "prefix-boundary decision spans conflict with existing atomic prompt spans"
+                            .into(),
+                    );
+                }
+                let spans = compute_prefix_boundary_spans(
+                    &prepared.prompt.tokens,
+                    boundary_id,
+                    config.limits.prefill_chunk_size,
+                )?;
+                let prefix_len = spans[0].end;
+                prepared.prompt.conditioning =
+                    span_conditioning(&prepared.prompt.tokens, prefix_len, &spans);
+                prepared.prompt.message_boundaries = vec![prefix_len];
+                prepared.prompt.preserve_message_anchor = true;
+                prepared.prompt.data.spans = spans;
+            }
             crate::model::admission::validate_prompt(config, &prepared.prompt)?;
             prompts.push(prepared.prompt);
         }
@@ -835,69 +1325,150 @@ fn prepare_questions(
     Ok(prompts)
 }
 
+fn validate_anchor_event(event: GenerationEvent) -> Result<u64> {
+    // Cancellation also emits zero tokens, but never publishes a successful anchor.
+    match event {
+        GenerationEvent::Finished {
+            prompt_tokens,
+            generated_tokens: 0,
+            reused_prompt_tokens,
+            termination: crate::output::Termination::Eos,
+            ..
+        } => Ok((prompt_tokens as u64).saturating_sub(reused_prompt_tokens)),
+        GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => Err(error),
+        _ => Err(Error::execution(
+            ExecutionError::Completion,
+            "unexpected decision prefix warmup event",
+        )),
+    }
+}
+
+async fn await_prefill_anchor(mut generation: crate::server::Generation) -> Result<u64> {
+    let result = match generation.events.recv().await {
+        Some(event) => validate_anchor_event(event),
+        None => Err(generation.failure()),
+    };
+    if result.is_err() {
+        generation.fail_output();
+    }
+    result
+}
+
+async fn score_prompts_with_warmup<P, FWarm, WarmFut, FScore, ScoreFut>(
+    prompts: Vec<P>,
+    warmup: Option<P>,
+    mut warm_prefix: FWarm,
+    mut score_one: FScore,
+) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])>
+where
+    FWarm: FnMut(P) -> WarmFut,
+    WarmFut: std::future::Future<Output = Result<u64>>,
+    FScore: FnMut(P) -> ScoreFut,
+    ScoreFut: std::future::Future<Output = Result<((Vec<f64>, f64), [u64; 3])>>,
+{
+    let mut answers = Vec::with_capacity(prompts.len());
+    let mut usage = [0u64; 3];
+    if prompts.is_empty() {
+        return Ok((answers, usage));
+    }
+    let uncached_warmup = if let Some(warmup_prompt) = warmup {
+        warm_prefix(warmup_prompt).await?
+    } else {
+        0
+    };
+    for prompt in prompts {
+        let (score, q_usage) = score_one(prompt).await?;
+        answers.push(score);
+        for (slot, value) in usage.iter_mut().zip(q_usage) {
+            *slot += value;
+        }
+    }
+    usage[1] = usage[1].saturating_sub(uncached_warmup);
+    Ok((answers, usage))
+}
+
+async fn score_one(
+    mut generation: crate::server::Generation,
+    ids: Vec<u32>,
+) -> Result<((Vec<f64>, f64), [u64; 3])> {
+    let mut scores = None;
+    loop {
+        let Some(event) = generation.events.recv().await else {
+            generation.fail_output();
+            return Err(generation.failure());
+        };
+        match event {
+            GenerationEvent::LogprobToken(value) if scores.is_none() => {
+                match probabilities(&ids, &value) {
+                    Ok(score) => scores = Some(score),
+                    Err(error) => {
+                        generation.fail_output();
+                        return Err(error);
+                    }
+                }
+            }
+            GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens,
+                reused_prompt_tokens,
+                ..
+            } => {
+                if generated_tokens != 1 || scores.is_none() {
+                    generation.fail_output();
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "decision read must return exactly one scored token",
+                    ));
+                }
+                generation.complete_output();
+                return Ok((
+                    scores.unwrap(),
+                    [
+                        prompt_tokens as u64,
+                        reused_prompt_tokens,
+                        u64::from(generated_tokens),
+                    ],
+                ));
+            }
+            GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => {
+                generation.fail_output();
+                return Err(error);
+            }
+            _ => {
+                generation.fail_output();
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    "unexpected decision scoring event",
+                ));
+            }
+        }
+    }
+}
+
 async fn score(
     state: &HttpState,
     prompts: Vec<Prompt>,
 ) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
     let (model, _) = state.text_runtime()?;
-    let mut answers = Vec::new();
-    let mut usage = [0; 3];
-    for prompt in prompts {
-        let ids = prompt.logprob_token_ids.clone();
-        let mut generation = model
-            .generate_for_output(vec![prompt], None)?
-            .remove(0);
-        let mut scores = None;
-        loop {
-            let Some(event) = generation.events.recv().await else {
-                generation.fail_output();
-                return Err(generation.failure());
-            };
-            match event {
-                GenerationEvent::LogprobToken(value) if scores.is_none() => {
-                    match probabilities(&ids, &value) {
-                        Ok(score) => scores = Some(score),
-                        Err(error) => {
-                            generation.fail_output();
-                            return Err(error);
-                        }
-                    }
-                }
-                GenerationEvent::Finished {
-                    prompt_tokens,
-                    generated_tokens,
-                    reused_prompt_tokens,
-                    ..
-                } => {
-                    if generated_tokens != 1 || scores.is_none() {
-                        generation.fail_output();
-                        return Err(Error::execution(
-                            ExecutionError::Completion,
-                            "decision read must return exactly one scored token",
-                        ));
-                    }
-                    generation.complete_output();
-                    usage[0] += prompt_tokens as u64;
-                    usage[1] += reused_prompt_tokens;
-                    usage[2] += u64::from(generated_tokens);
-                    answers.push(scores.unwrap());
-                    break;
-                }
-                GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => {
-                    generation.fail_output();
-                    return Err(error);
-                }
-                _ => {
-                    generation.fail_output();
-                    return Err(Error::execution(
-                        ExecutionError::Completion,
-                        "unexpected decision scoring event",
-                    ));
-                }
-            }
-        }
-    }
-    Ok((answers, usage))
+    let warmup = if state.frontend.has_decision_template() {
+        derive_shared_prefix_warmup(&prompts)
+    } else {
+        None
+    };
+    score_prompts_with_warmup(
+        prompts,
+        warmup,
+        |warmup_prompt| async {
+            let generation = model.prefill_anchor(warmup_prompt)?;
+            await_prefill_anchor(generation).await
+        },
+        |prompt| async {
+            let ids = prompt.logprob_token_ids.clone();
+            let generation = model.generate_for_output(vec![prompt], None)?.remove(0);
+            score_one(generation, ids).await
+        },
+    )
+    .await
 }
 
 fn probabilities(ids: &[u32], value: &crate::execution::TokenLogprobs) -> Result<(Vec<f64>, f64)> {
