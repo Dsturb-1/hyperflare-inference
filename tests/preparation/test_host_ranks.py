@@ -2690,14 +2690,14 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
 
     class _FakeFabric:
         streams = 1
-        transport = SimpleNamespace(endpoint="127.0.0.1:0")
 
         def __init__(self, *_a, **_kw):
+            self.transport = SimpleNamespace(
+                endpoint="127.0.0.1:0",
+                configure=lambda _endpoints: events.append("fabric_configure"),
+            )
             self.thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
             self.readers = {}
-
-        def configure(self, _endpoints):
-            pass
 
         def close(self):
             events.append("fabric_close")
@@ -2733,6 +2733,7 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
     monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
 
     def failing_prepare(*_a, **_kw):
+        events.append("prepare_called")
         raise RuntimeError("boom during prepare")
 
     try:
@@ -2744,6 +2745,8 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
                 checkpoint=SimpleNamespace(repository=str(snapshot), revision="rev"),
             )
         assert exc_info.value.code == 1
+        assert "fabric_configure" in events
+        assert "prepare_called" in events
         assert "fabric_close" in events
         assert "source_close" in events
         assert rendezvous.stopping.is_set()
@@ -2751,6 +2754,47 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
     finally:
         for sock in (root_ctrl, peer_ctrl, root_exec, peer_exec):
             sock.close()
+
+
+def test_host_rendezvous_admit_fabric_closes_fabric_on_handshake_failure(monkeypatch):
+    """HostRendezvous._admit_fabric() closes its FabricSource if handshake or configure fails."""
+    from types import SimpleNamespace
+
+    from ignition.preparation import checkpoint_fabric, host_ranks
+
+    events = []
+
+    class _FailingFabric:
+        streams = 1
+
+        def __init__(self, *_a, **_kw):
+            self.transport = SimpleNamespace(
+                endpoint="127.0.0.1:0",
+                configure=lambda _endpoints: (_ for _ in ()).throw(RuntimeError("configure boom")),
+            )
+
+        def close(self):
+            events.append("fabric_close")
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.identity = "id"
+    rendezvous.checkpoint_fabric = {"streams": 1}
+
+    monkeypatch.setattr(checkpoint_fabric, "FabricSource", _FailingFabric)
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: {"endpoint": "127.0.0.1:1"})
+
+    with pytest.raises(RuntimeError, match="configure boom"):
+        rendezvous._admit_fabric(
+            [object()],
+            object(),
+            b"k" * 32,
+            server_factory=object(),
+            progress=None,
+            label="checkpoint ranges",
+        )
+    assert events == ["fabric_close"]
 
 
 def test_host_rendezvous_prepare_times_out_on_silent_peer_report(tmp_path, monkeypatch):

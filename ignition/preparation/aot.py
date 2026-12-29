@@ -2630,6 +2630,7 @@ class ForwardCache:
             if stage_cache is not None:
                 released_any = stage_cache.evict_finished(step) or released_any
             templates.clear()
+            newly_loaded.clear()
             unique_bounds = None
             bound = None
             composite = None

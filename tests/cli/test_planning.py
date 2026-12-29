@@ -1121,7 +1121,9 @@ def test_sparse_nvml_gpu_indices_select_by_device_index_not_position(monkeypatch
             captured_gpu.append(topology)
             return ("control", None, None)
 
-        def fake_peer_session(_control, *, rank, gpu, world, config, checkpoint_token_file, progress):
+        def fake_peer_session(
+            _control, *, rank, gpu, world, config, checkpoint_token_file, local_checkpoint=None, progress
+        ):
             session_gpus.append(gpu)
             return 0
 

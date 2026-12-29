@@ -1205,23 +1205,28 @@ class HostRendezvous(_RendezvousBase):
             server_factory=server_factory,
             **self.checkpoint_fabric,
         )
-        for control in controls:
-            send_json(control, {"cmd": "checkpoint-fabric", "config": self.checkpoint_fabric})
-        endpoints = [fabric.transport.endpoint]
-        for control in controls:
-            reply = receive_json(control)
-            if not isinstance(reply, dict) or "endpoint" not in reply:
-                raise RuntimeError(f"peer did not send its {label} fabric endpoint")
-            endpoints.append(reply["endpoint"])
-        for control in controls:
-            send_json(control, {"endpoints": endpoints})
-        fabric.transport.configure(endpoints)
-        for control in controls:
-            if receive_json(control) != {"fabric_ready": True}:
-                raise RuntimeError(f"peer did not confirm its {label} fabric endpoints")
-        if progress is not None:
-            progress(f"{label}: fabric TCP, {fabric.streams} streams per peer")
-        return fabric
+        try:
+            for control in controls:
+                send_json(control, {"cmd": "checkpoint-fabric", "config": self.checkpoint_fabric})
+            endpoints = [fabric.transport.endpoint]
+            for control in controls:
+                reply = receive_json(control)
+                if not isinstance(reply, dict) or "endpoint" not in reply:
+                    raise RuntimeError(f"peer did not send its {label} fabric endpoint")
+                endpoints.append(reply["endpoint"])
+            for control in controls:
+                send_json(control, {"endpoints": endpoints})
+            fabric.transport.configure(endpoints)
+            for control in controls:
+                if receive_json(control) != {"fabric_ready": True}:
+                    raise RuntimeError(f"peer did not confirm its {label} fabric endpoints")
+            if progress is not None:
+                progress(f"{label}: fabric TCP, {fabric.streams} streams per peer")
+            return fabric
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                fabric.close()
+            raise
 
     def prepare(self, snapshot, config, prepare, *, checkpoint, progress=None, core_storage=None):
         """Prepare every rank before returning the root-owned group; any failure ends every rank.
