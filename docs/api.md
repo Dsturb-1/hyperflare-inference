@@ -1484,7 +1484,7 @@ On cores without core-declared `FrontendSettings.decision`, questions run
 sequentially after a shared state message (reusing prefix) with thinking
 disabled where supported, an `Answer:` cue, and verified single-token labels
 (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token `logprob_token_ids`.
-Cores declaring `FrontendSettings.decision` (`has_template`, `max_slots`,
+Cores declaring `FrontendSettings.decision` (`max_slots`,
 `slot_token_ids`, and optional `prefix_boundary_token_id`) render questions
 through their bundled `decision_template` asset (`{% mark %}` prefix boundary,
 slot-0/1 binary `noul` readout, shared-prefix `prefill_anchor` warmup when GPU

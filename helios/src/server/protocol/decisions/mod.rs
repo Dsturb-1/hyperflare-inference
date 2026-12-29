@@ -928,16 +928,37 @@ fn derive_shared_prefix_warmup(prompts: &[Prompt], snapshots: u32) -> Option<Pro
             return None;
         }
     }
-    let mut anchor = first.clone();
-    anchor.tokens.truncate(prefix_len);
-    anchor.data.spans.truncate(1);
-    anchor.conditioning.truncate(1);
-    anchor.message_boundaries.clear();
-    anchor.max_new_tokens = 0;
-    anchor.prefill_only = true;
-    anchor.logprobs = false;
-    anchor.logprob_token_ids.clear();
-    Some(anchor)
+    Some(Prompt {
+        tokens: prefix.to_vec(),
+        message_boundaries: Vec::new(),
+        data: crate::model::PromptData {
+            spans: vec![0..prefix_len],
+            spans_are_text: true,
+            ..crate::model::PromptData::default()
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning: vec![prefix_event],
+        sampling: first.sampling.clone(),
+        core_parameters: first.core_parameters.clone(),
+        max_new_tokens: 0,
+        reasoning_cut: first.reasoning_cut.clone(),
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: first.ignore_eos,
+        cache_salt: first.cache_salt.clone(),
+        cache_write_policy: first.cache_write_policy,
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: true,
+        preserve_message_anchor: first.preserve_message_anchor,
+        defer_uneconomical_anchor: first.defer_uneconomical_anchor,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: first.prederived_cache_salt.clone(),
+    })
 }
 
 /// Reuse the prefix SHA-256 across questions sharing the exact prefix tokens at `boundary`.
@@ -1009,9 +1030,9 @@ fn prepare_template_questions(
             return Err("core decision slot_token_id exceeds model vocabulary".into());
         }
     }
-    let mut slot_labels = Vec::with_capacity(max_needed);
-    for &id in &decision.slot_token_ids[..max_needed] {
-        slot_labels.push(state.frontend.decode(&[id], false)?);
+    let slot_labels = state.frontend.decision_slot_labels();
+    if slot_labels.len() < max_needed {
+        return Err("core decision slot labels are unavailable for requested options".into());
     }
 
     let core_parameters = config

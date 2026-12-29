@@ -25,7 +25,7 @@ fn prompt_scoring_recognizes_features_without_protected_image_spans() {
     assert!(!data.is_image_position(5));
     assert!(!data.is_image_position(6));
 
-    // Text spans (e.g. PrefixLM decision spans) must never be misclassified as image positions.
+    // Text spans (e.g. bidirectional text prefill spans) must never be misclassified as image positions.
     let text_spans = PromptData {
         spans: vec![0..4, 4..7],
         spans_are_text: true,

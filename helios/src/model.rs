@@ -328,7 +328,7 @@ pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
-    /// True when `spans` partition text tokens (for example PrefixLM decision spans)
+    /// True when `spans` partition text tokens (for example bidirectional text prefill spans)
     /// rather than image placeholder spans.
     pub spans_are_text: bool,
     pub language_index: Option<i32>,

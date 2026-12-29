@@ -148,8 +148,6 @@ pub struct TokenList {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionSettings {
-    #[serde(default)]
-    pub has_template: bool,
     pub max_slots: u32,
     #[serde(default)]
     pub slot_token_ids: Vec<u32>,
@@ -1181,6 +1179,7 @@ pub struct Frontend {
     image_placeholder_token_id: Option<u32>,
     decision_settings: Option<DecisionSettings>,
     decision_template: Option<jinja::CompiledTemplate>,
+    decision_slot_labels: Vec<String>,
     tokenizer: Arc<Tokenizer>,
     /// Half-width in bytes of the longest added-vocabulary token, used to size split-boundary
     /// verification windows without rescanning the added vocabulary on each request.
@@ -2026,6 +2025,18 @@ impl Frontend {
         );
     }
 
+    fn prepare_decision_slot_labels(&mut self) -> Result<()> {
+        self.decision_slot_labels.clear();
+        if let Some(settings) = self.decision_settings.as_ref() {
+            self.decision_slot_labels
+                .reserve(settings.slot_token_ids.len());
+            for &id in &settings.slot_token_ids {
+                self.decision_slot_labels.push(self.decode(&[id], false)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_decision_template(mut self, asset: Asset) -> Result<Self> {
         let bytes = asset.read()?;
         let source = String::from_utf8(bytes).map_err(|error| {
@@ -2042,6 +2053,7 @@ impl Frontend {
         })?;
         self.extend_decision_template_controls(&source);
         self.decision_template = Some(compiled);
+        self.prepare_decision_slot_labels()?;
         Ok(self)
     }
 
@@ -2060,6 +2072,7 @@ impl Frontend {
         self = self.with_decision_settings(Some(decision));
         self.extend_decision_template_controls(source);
         self.decision_template = Some(compiled);
+        self.prepare_decision_slot_labels()?;
         Ok(self)
     }
 
@@ -2069,6 +2082,10 @@ impl Frontend {
 
     pub fn has_decision_template(&self) -> bool {
         self.decision_template.is_some()
+    }
+
+    pub(crate) fn decision_slot_labels(&self) -> &[String] {
+        &self.decision_slot_labels
     }
 
     /// Render and tokenize one decision context with the bundled `"decision_template"`,
@@ -2455,6 +2472,7 @@ impl Frontend {
             image_placeholder_token_id,
             decision_settings: None,
             decision_template: None,
+            decision_slot_labels: Vec::new(),
             bos_token_id,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
@@ -4024,6 +4042,7 @@ mod tests {
             translation_template: None,
             decision_settings: None,
             decision_template: None,
+            decision_slot_labels: Vec::new(),
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
@@ -4145,6 +4164,7 @@ mod tests {
                 translation_template: None,
                 decision_settings: None,
                 decision_template: None,
+                decision_slot_labels: Vec::new(),
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,

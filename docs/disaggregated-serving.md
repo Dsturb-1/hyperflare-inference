@@ -108,8 +108,10 @@ and standalone prefill-only anchoring.
 
 Decode skips remote prefill delegation and executes locally for:
 
-- `prompt_logprobs` / `echo + logprobs` scoring requests and `/v1/systemone` /
-  `/v1/decisions` decision endpoints.
+- `prompt_logprobs` / `echo + logprobs` scoring requests, `/v1/systemone` /
+  `/v1/decisions` decision endpoints, and prompts carrying text prefill spans
+  (`PromptData::spans_are_text = true`, because `PrefillHandoffRequest` does
+  not transmit text-span boundaries).
 - Non-encoded media inputs (`VideoClip`/`VideoChunk`, pre-decoded RGB images,
   and `/v1/audio/speech` voice-cloning `audio_reference`), incrementing
   `flare_handoff_fallback_total{reason="unsupported_media"}`. Standard encoded

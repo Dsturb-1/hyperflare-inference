@@ -56,10 +56,7 @@ fn load_frontend_inner(
         frontend_settings.prompt_encoder,
         crate::frontend::PromptEncoder::Jinja
     );
-    let has_decision_template = frontend_settings
-        .decision
-        .as_ref()
-        .is_some_and(|decision| decision.has_template);
+    let has_decision_template = frontend_settings.decision.is_some();
     let mut expected: Vec<&str> = if jinja {
         vec!["tokenizer", "chat_template"]
     } else {
@@ -144,14 +141,15 @@ fn validate_decision_settings(
     decision: &crate::frontend::DecisionSettings,
 ) -> Result<()> {
     crate::runtime_core::validate_decision_settings(
-        decision.has_template,
         decision.max_slots,
         &decision.slot_token_ids,
         decision.prefix_boundary_token_id,
         model.contract.is_zero_kv(),
         model.contract.vocabulary as u64,
         model.contract.input_vocabulary as u64,
-        model.contract.frontend.image_tokens.is_some(),
+        model.contract.frontend.image_tokens.is_some()
+            || model.contract.vision.enabled()
+            || model.contract.vision.features_per_request > 0,
         model.contract.frontend.position_dimensions as u32,
         model.logprob_token_id_capacity > 0,
     )
@@ -3057,7 +3055,6 @@ mod tests {
         model.contract.frontend.position_dimensions = 0;
         model.logprob_token_id_capacity = 128;
         let valid = crate::frontend::DecisionSettings {
-            has_template: true,
             max_slots: 256,
             slot_token_ids: vec![1, 2, 3],
             prefix_boundary_token_id: Some(4),
@@ -3085,16 +3082,9 @@ mod tests {
         bad.prefix_boundary_token_id = Some(model.contract.input_vocabulary as u32);
         assert!(validate_decision_settings(&model, &bad).is_err());
 
-        // has_template = false must fail closed even without prefix_boundary_token_id.
-        let mut bad = valid.clone();
-        bad.has_template = false;
-        bad.prefix_boundary_token_id = None;
-        assert!(validate_decision_settings(&model, &bad).is_err());
-
         // Zero vocabulary or input_vocabulary must fail closed.
         assert!(
             crate::runtime_core::validate_decision_settings(
-                true,
                 256,
                 &[1, 2],
                 None,
@@ -3109,7 +3099,6 @@ mod tests {
         );
         assert!(
             crate::runtime_core::validate_decision_settings(
-                true,
                 256,
                 &[1, 2],
                 None,
@@ -3123,7 +3112,7 @@ mod tests {
             .is_err()
         );
 
-        // Incompatible core contracts: logprob_token_id_capacity == 0, image_tokens, 3D positions.
+        // Incompatible core contracts: logprob_token_id_capacity == 0, image_tokens, vision, 3D positions.
         let mut no_lp = model.clone();
         no_lp.logprob_token_id_capacity = 0;
         assert!(validate_decision_settings(&no_lp, &valid).is_err());
@@ -3135,6 +3124,10 @@ mod tests {
             video_feature_token: None,
         });
         assert!(validate_decision_settings(&with_img, &valid).is_err());
+
+        let mut with_vision = model.clone();
+        with_vision.contract.vision.features_per_request = 16;
+        assert!(validate_decision_settings(&with_vision, &valid).is_err());
 
         let mut pos3d = model.clone();
         pos3d.contract.frontend.position_dimensions = 3;
@@ -3194,7 +3187,6 @@ mod tests {
         validate_decision_frontend_tokens(
             &frontend,
             &crate::frontend::DecisionSettings {
-                has_template: true,
                 max_slots: 2,
                 slot_token_ids: vec![0, 1],
                 prefix_boundary_token_id: Some(bound_id),
@@ -3207,7 +3199,6 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 1],
                     prefix_boundary_token_id: Some(base_id),
@@ -3221,7 +3212,6 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 1],
                     prefix_boundary_token_id: Some(ws_id),
@@ -3235,7 +3225,6 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 1],
                     prefix_boundary_token_id: Some(999),
@@ -3247,7 +3236,6 @@ mod tests {
             validate_decision_frontend_tokens(
                 &frontend,
                 &crate::frontend::DecisionSettings {
-                    has_template: true,
                     max_slots: 2,
                     slot_token_ids: vec![0, 999],
                     prefix_boundary_token_id: None,
@@ -3302,7 +3290,6 @@ mod tests {
             "tokenizer": {},
             "eos_token_ids": [1],
             "decision": {
-                "has_template": true,
                 "max_slots": 2,
                 "slot_token_ids": [2, 3]
             }
@@ -3360,7 +3347,7 @@ mod tests {
         assert_eq!(batch[0].token_ids, vec![0, 4, 5, 1]);
         assert_eq!(batch[0].prefix_boundary, Some(2));
 
-        // Missing decision_template asset when has_template = true must fail closed.
+        // Missing decision_template asset when FrontendSettings.decision is present must fail closed.
         let bad_obj = serde_json::json!({
             "assets": {
                 "tokenizer": {

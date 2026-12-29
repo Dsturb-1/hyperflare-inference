@@ -1507,9 +1507,45 @@ fn validate_sampling(value: &serde_json::Value) -> super::Result<()> {
     Ok(())
 }
 
+fn execution_has_logprob_token_ids(index: &super::wire::ModelIndex) -> Option<bool> {
+    index
+        .ranks
+        .first()
+        .and_then(|rank| rank.execution.as_ref())
+        .map(|execution| {
+            execution.buffers.iter().any(|buffer| {
+                buffer.name == "logprob_token_ids"
+                    && buffer.shape.get(1).copied().unwrap_or(0) > 0
+            })
+        })
+}
+
+fn execution_json_has_logprob_token_ids(execution: &serde_json::Value) -> bool {
+    execution
+        .get("buffers")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|buffers| {
+            buffers.iter().any(|buffer| {
+                buffer.get("name").and_then(serde_json::Value::as_str)
+                    == Some("logprob_token_ids")
+                    && buffer
+                        .get("shape")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|shape| shape.get(1))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+            })
+        })
+}
+
 pub(crate) fn validate_metadata(request: &CaptureRequest) -> super::Result<()> {
     if let Some(server) = request.server.as_ref() {
-        serving_metadata(&mut Default::default(), server)?;
+        let execution_has_logprob_ids = request
+            .execution
+            .as_ref()
+            .map(execution_json_has_logprob_token_ids);
+        serving_metadata_with_execution(&mut Default::default(), server, execution_has_logprob_ids)?;
     }
     Ok(())
 }
@@ -1517,6 +1553,15 @@ pub(crate) fn validate_metadata(request: &CaptureRequest) -> super::Result<()> {
 pub(crate) fn serving_metadata(
     index: &mut super::wire::ModelIndex,
     server: &serde_json::Value,
+) -> super::Result<serde_json::Map<String, serde_json::Value>> {
+    let execution_has_logprob_ids = execution_has_logprob_token_ids(index);
+    serving_metadata_with_execution(index, server, execution_has_logprob_ids)
+}
+
+fn serving_metadata_with_execution(
+    index: &mut super::wire::ModelIndex,
+    server: &serde_json::Value,
+    execution_has_logprob_ids: Option<bool>,
 ) -> super::Result<serde_json::Map<String, serde_json::Value>> {
     use super::wire;
     let mut server = server
@@ -1700,39 +1745,40 @@ pub(crate) fn serving_metadata(
             .model_contract
             .as_ref()
             .map_or(0u64, |c| c.vocabulary);
-        let input_vocab = contract.model_contract.as_ref().map_or(0u64, |c| {
-            if c.input_vocabulary > 0 {
-                c.input_vocabulary
-            } else {
-                c.vocabulary
-            }
-        });
-        let has_image_tokens = contract
+        let input_vocab = contract
             .model_contract
             .as_ref()
-            .and_then(|c| c.frontend.as_ref())
-            .is_some_and(|f| f.image_tokens.is_some());
+            .map_or(0u64, |c| c.input_vocabulary);
+        let has_vision = contract.model_contract.as_ref().is_some_and(|c| {
+            c.frontend
+                .as_ref()
+                .is_some_and(|f| f.image_tokens.is_some())
+                || c.vision
+                    .as_ref()
+                    .is_some_and(|v| v.features_per_request > 0 || v.max_images > 0)
+        });
         let position_dimensions = contract
             .model_contract
             .as_ref()
             .and_then(|c| c.frontend.as_ref())
             .map_or(0, |f| f.position_dimensions);
-        let has_logprobs_output = contract.model_contract.as_ref().is_some_and(|c| {
+        let has_logprobs_contract = contract.model_contract.as_ref().is_some_and(|c| {
             c.graphs.iter().any(|g| {
                 g.outputs
                     .iter()
                     .any(|o| o.kind == super::wire::OutputKind::Logprobs as i32)
             })
         });
+        let has_logprobs_output =
+            has_logprobs_contract && execution_has_logprob_ids.unwrap_or(true);
         helios_core::runtime_core::validate_decision_settings(
-            decision.has_template,
             decision.max_slots,
             &decision.slot_token_ids,
             decision.prefix_boundary_token_id,
             zero_kv,
             vocab,
             input_vocab,
-            has_image_tokens,
+            has_vision,
             position_dimensions,
             has_logprobs_output,
         )
@@ -1743,11 +1789,7 @@ pub(crate) fn serving_metadata(
     } else {
         vec!["tokenizer"]
     };
-    if frontend
-        .decision
-        .as_ref()
-        .is_some_and(|decision| decision.has_template)
-    {
+    if frontend.decision.is_some() {
         expected.push("decision_template");
         expected.sort();
     }
@@ -3414,6 +3456,137 @@ mod asset_tests {
         assert_eq!(decode_graph.output_bindings.len(), 1);
         assert_eq!(decode_graph.output_bindings[0].buffer_name, "rgb_output");
         assert!(decode_graph.output_bindings[0].rank_zero_only);
+    }
+
+    #[test]
+    fn decision_serving_metadata_enforces_export_startup_parity() {
+        let base_decision_server = || {
+            serde_json::json!({
+                "model_id": "test/decision-model",
+                "identity": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "max_sequence_tokens": 128,
+                "prefill_chunk_size": 64,
+                "pages": 4,
+                "state_rows": 4,
+                "snapshots": 2,
+                "page_tokens": 16,
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 0.0, "top_k": 1, "top_p": 1.0,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "frontend": {
+                    "prompt_encoder": "PROMPT_JINJA",
+                    "eos_token_ids": [2],
+                    "decision": {
+                        "max_slots": 4,
+                        "slot_token_ids": [10, 11],
+                        "prefix_boundary_token_id": 12
+                    }
+                },
+                "assets": {
+                    "tokenizer": {"text": "{}"},
+                    "chat_template": {"text": "{{ messages }}"},
+                    "decision_template": {"text": "{{ state }}{% mark %}{{ instructions }}"}
+                },
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 100,
+                    "input_vocabulary": 100,
+                    "graphs": [{
+                        "graph": "decode",
+                        "kind": "DECODE",
+                        "inputs": [],
+                        "outputs": [{
+                            "buffer": "completion_logprobs",
+                            "kind": "LOGPROBS",
+                            "rate_hz": 0,
+                            "default_variant": false
+                        }],
+                        "state": [],
+                        "state_rows_per_request": 1,
+                        "embedding_tables": [],
+                        "tuned_bindings": []
+                    }]
+                }
+            })
+        };
+        let index_with_logprob_ids = |cap: u64| {
+            let mut buffers = Vec::new();
+            if cap > 0 {
+                buffers.push(super::super::wire::Buffer {
+                    name: "logprob_token_ids".into(),
+                    shape: vec![1, cap],
+                    ..Default::default()
+                });
+            }
+            super::super::wire::ModelIndex {
+                ranks: vec![super::super::wire::BundleIndex {
+                    execution: Some(super::super::wire::Execution {
+                        buffers,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+
+        // Valid decision core with positive logprob_token_ids buffer capacity succeeds.
+        let mut ok_index = index_with_logprob_ids(16);
+        let assets = super::serving_metadata(&mut ok_index, &base_decision_server()).unwrap();
+        assert!(assets.contains_key("decision_template"));
+        assert!(ok_index.frontend.as_ref().unwrap().decision.is_some());
+
+        // Missing logprob_token_ids buffer in execution fails closed even when OutputKind::Logprobs exists.
+        let mut missing_buf_index = index_with_logprob_ids(0);
+        assert!(super::serving_metadata(&mut missing_buf_index, &base_decision_server()).is_err());
+
+        // Zero dim-1 capacity on logprob_token_ids buffer fails closed.
+        let mut zero_cap_index = super::super::wire::ModelIndex {
+            ranks: vec![super::super::wire::BundleIndex {
+                execution: Some(super::super::wire::Execution {
+                    buffers: vec![super::super::wire::Buffer {
+                        name: "logprob_token_ids".into(),
+                        shape: vec![1, 0],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(super::serving_metadata(&mut zero_cap_index, &base_decision_server()).is_err());
+
+        // input_vocabulary == 0 must fail closed (no silent fallback to vocabulary).
+        let mut zero_in_vocab = base_decision_server();
+        zero_in_vocab["model_contract"]["input_vocabulary"] = serde_json::json!(0);
+        assert!(
+            super::serving_metadata(&mut index_with_logprob_ids(16), &zero_in_vocab).is_err()
+        );
+
+        // Vision core (features_per_request > 0) must fail closed even without image_tokens.
+        let mut with_vision = base_decision_server();
+        with_vision["model_contract"]["vision"] = serde_json::json!({
+            "feature_slots": 1,
+            "features_per_request": 16,
+            "max_images": 1,
+            "patches_per_feature": 4
+        });
+        assert!(
+            super::serving_metadata(&mut index_with_logprob_ids(16), &with_vision).is_err()
+        );
+
+        // Missing decision_template asset when FrontendSettings.decision is present fails closed.
+        let mut missing_tpl = base_decision_server();
+        missing_tpl["assets"]
+            .as_object_mut()
+            .unwrap()
+            .remove("decision_template");
+        assert!(
+            super::serving_metadata(&mut index_with_logprob_ids(16), &missing_tpl).is_err()
+        );
     }
 }
 

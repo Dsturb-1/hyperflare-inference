@@ -104,7 +104,6 @@ pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<(
 }
 #[allow(clippy::too_many_arguments)]
 fn check_decision_settings(
-    has_template: bool,
     max_slots: u32,
     slot_token_ids: &[u32],
     prefix_boundary_token_id: Option<u32>,
@@ -117,9 +116,6 @@ fn check_decision_settings(
 ) -> std::result::Result<(), &'static str> {
     if zero_kv {
         return Err("decision settings are only supported for autoregressive text cores");
-    }
-    if !has_template {
-        return Err("decision settings require has_template = true");
     }
     if !has_logprobs_output {
         return Err("decision settings require a model core with a LOGPROBS output");
@@ -157,7 +153,6 @@ fn check_decision_settings(
 
 #[allow(clippy::too_many_arguments)]
 pub fn validate_decision_settings(
-    has_template: bool,
     max_slots: u32,
     slot_token_ids: &[u32],
     prefix_boundary_token_id: Option<u32>,
@@ -169,7 +164,6 @@ pub fn validate_decision_settings(
     has_logprobs_output: bool,
 ) -> crate::Result<()> {
     check_decision_settings(
-        has_template,
         max_slots,
         slot_token_ids,
         prefix_boundary_token_id,
@@ -190,7 +184,6 @@ mod decision_kani_proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn decision_settings_validation_enforces_contract_bounds() {
-        let has_template: bool = kani::any();
         let max_slots: u32 = kani::any();
         let slot_count: usize = kani::any();
         kani::assume(slot_count <= 4);
@@ -228,7 +221,6 @@ mod decision_kani_proofs {
             None => true,
         };
         let expected = !zero_kv
-            && has_template
             && has_logprobs_output
             && vocabulary > 0
             && input_vocabulary > 0
@@ -242,7 +234,6 @@ mod decision_kani_proofs {
 
         assert_eq!(
             check_decision_settings(
-                has_template,
                 max_slots,
                 slot_token_ids,
                 prefix_boundary_token_id,
@@ -262,7 +253,6 @@ mod decision_kani_proofs {
     fn decision_settings_validation_accepts_reachable_valid_core() {
         assert!(
             validate_decision_settings(
-                true,
                 4,
                 &[10, 20],
                 Some(30),

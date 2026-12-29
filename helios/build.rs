@@ -106,10 +106,6 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(
-                ".flare.runtime.DecisionSettings.has_template",
-                "#[serde(default)]",
-            )
-            .field_attribute(
                 ".flare.runtime.DecisionSettings.slot_token_ids",
                 "#[serde(default)]",
             )

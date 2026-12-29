@@ -36,7 +36,8 @@ semantics rather than preparation-time Python dispatch.
   fix the parameter at its default, and seed remains request-controlled.
 - Validate checkpoint configuration for structural data (EOS and template
   tokens, image preprocessing, vision position geometry) and export only
-  first-class Protobuf fields plus tokenizer and chat-template assets. Never
+  first-class Protobuf fields plus tokenizer, chat-template, and optional
+  core-declared decision-template assets. Never
   export raw generation, tokenizer, processor, or model config files; Helios
   consumes prepared settings without per-model sampling policy.
 

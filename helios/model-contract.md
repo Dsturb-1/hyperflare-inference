@@ -627,13 +627,13 @@ with `add_special_tokens = false` and no chat-template asset; encode-only
 diffusion cores using `PROMPT_JINJA` may compile chat templates without
 assistant boundary markers. Only `tokenizer.json`, the chat template (when required by the prompt encoder),
 and the optional `"decision_template"` Jinja asset (when `FrontendSettings.decision`
-field 8 declares `has_template = true`) are frontend payload assets (EOS/template
+field 8 is present) are frontend payload assets (EOS/template
 tokens, image settings, decision metadata, and sampling defaults are typed Protobuf
 metadata; explicit request values win). `FrontendSettings.decision`
-(`DecisionSettings`: `has_template`, `max_slots`, unique `slot_token_ids` within
+(`DecisionSettings`: `max_slots`, unique `slot_token_ids` within
 `vocabulary`, and optional non-whitespace added `prefix_boundary_token_id` within
 `input_vocabulary`) applies only to autoregressive text cores (incompatible with
-`image_tokens` and 3D positions); for `/v1/decisions` and `/v1/systemone` context
+vision/`image_tokens` and 3D positions); for `/v1/decisions` and `/v1/systemone` context
 keys, slot-to-response mapping, and HTTP validation, stops, observation, admission,
 status codes, and `/metrics`, see [the native inference APIs](../docs/api.md). Per
 [the core principles](../docs/core-principles.md), frontend identifiers never

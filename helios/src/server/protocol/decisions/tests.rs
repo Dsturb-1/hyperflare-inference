@@ -957,7 +957,6 @@ fn decision_template_preserves_special_slot_tokens_and_blocks_non_special_marker
     .unwrap()
     .with_decision_template_source(
         DecisionSettings {
-            has_template: true,
             max_slots: 256,
             slot_token_ids: vec![2, 3],
             prefix_boundary_token_id: Some(5),
@@ -1075,7 +1074,6 @@ fn decision_template_metaspace_prepend_splits_cleanly_at_token_boundary() {
     .unwrap()
     .with_decision_template_source(
         DecisionSettings {
-            has_template: true,
             max_slots: 16,
             slot_token_ids: vec![5, 6],
             prefix_boundary_token_id: None,
@@ -1307,7 +1305,6 @@ fn render_decision_batch_dirty_region_adjacent_to_non_closing_mark_matches_whole
     .unwrap()
     .with_decision_template_source(
         crate::frontend::DecisionSettings {
-            has_template: true,
             max_slots: 2,
             slot_token_ids: vec![0, 1],
             prefix_boundary_token_id: None,

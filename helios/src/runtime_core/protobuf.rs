@@ -273,7 +273,6 @@ pub(super) fn frontend_settings_for(
     });
     let decision = value.decision.map(|d| {
         serde_json::json!({
-            "has_template": d.has_template,
             "max_slots": d.max_slots,
             "slot_token_ids": d.slot_token_ids,
             "prefix_boundary_token_id": d.prefix_boundary_token_id,
@@ -3221,7 +3220,6 @@ mod payload_tests {
         // Populated generic DecisionSettings round-trips through wire and frontend JSON.
         let with_decision = wire::FrontendSettings {
             decision: Some(wire::DecisionSettings {
-                has_template: true,
                 max_slots: 256,
                 slot_token_ids: vec![11, 12],
                 prefix_boundary_token_id: Some(99),
@@ -3232,7 +3230,6 @@ mod payload_tests {
             wire::FrontendSettings::decode(with_decision.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decision_decoded, with_decision);
         let decision_json = frontend_settings(decision_decoded).unwrap();
-        assert_eq!(decision_json["decision"]["has_template"], true);
         assert_eq!(decision_json["decision"]["max_slots"], 256);
         assert_eq!(decision_json["decision"]["slot_token_ids"], serde_json::json!([11, 12]));
         assert_eq!(decision_json["decision"]["prefix_boundary_token_id"], 99);

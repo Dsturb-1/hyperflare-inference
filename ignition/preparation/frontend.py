@@ -534,7 +534,6 @@ def video_settings(
 
 def decision_settings(
     *,
-    has_template: bool,
     max_slots: int,
     slot_token_ids: Sequence[int],
     vocabulary: int,
@@ -543,14 +542,13 @@ def decision_settings(
 ) -> dict[str, Any]:
     """Validate and normalize a recipe-declared `FrontendSettings.decision` payload.
 
-    Authoritative export and startup validation lives in
-    `helios_core::runtime_core::validate_decision_settings`, which also enforces
-    zero-KV, `image_tokens`, 3D-position, and `logprob_token_id_capacity` invariants.
+    This helper performs fail-fast recipe-local checks (`max_slots`, unique in-vocab
+    `slot_token_ids`, and optional `prefix_boundary_token_id`). Presence of
+    `FrontendSettings.decision` itself declares that the core bundles the optional
+    `"decision_template"` asset. Authoritative export and startup validation lives in
+    `helios_core::runtime_core::validate_decision_settings`, which additionally enforces
+    zero-KV, vision/`image_tokens`, 3D-position, and `logprob_token_ids` capacity invariants.
     """
-    if type(has_template) is not bool:
-        raise TypeError("decision has_template must be a bool")
-    if not has_template:
-        raise ValueError("decision settings require has_template=True")
     max_slots = _validate_positive_int(max_slots, "max_slots")
     vocab = _validate_positive_int(vocabulary, "vocabulary")
     in_vocab = vocab if input_vocabulary is None else _validate_positive_int(input_vocabulary, "input_vocabulary")
@@ -566,7 +564,6 @@ def decision_settings(
     if not ids or len(ids) > max_slots:
         raise ValueError(f"decision slot_token_ids length must be in [1, {max_slots}], got {len(ids)}")
     payload: dict[str, Any] = {
-        "has_template": has_template,
         "max_slots": max_slots,
         "slot_token_ids": ids,
     }

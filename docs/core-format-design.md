@@ -147,7 +147,7 @@ every payload tensor begins on a 4,096-byte data offset; gaps use reserved
 | `model.safetensors` | `flare.manifest` | U8 `ProtectedCore` envelope, signed shared body, and inline or external deployment/rank body references |
 | `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `DeploymentBody` or `RankBody` spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame |
 | `model.safetensors` | `flare.locations` | U8 unsigned `LocationSet` mapping payload IDs to file/tensor locations, optional `ExternalRepositoryHint` cross-commit/cross-repo references, and availability hints |
-| `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template` | Referenced frontend assets |
+| `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template`, `frontend.decision-template` | Referenced frontend assets (`frontend.decision-template` is optional and present when `FrontendSettings.decision` is declared) |
 | `weights/*.safetensors` and nested weight files | `flare.payload` | U8 stable, tuned, or TP-specific weight payload |
 | `deployments/<id>/rank-<n>/kernels.safetensors` | `flare.payload` | U8 concatenated zstd-compressed cubin resources addressed by signed slices |
 | `deployments/<id>/rank-<n>/graphs.safetensors` | `flare.payload` | U8 concatenated zstd-compressed graph resources addressed by signed slices |
