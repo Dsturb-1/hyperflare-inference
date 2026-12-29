@@ -5103,6 +5103,7 @@ SOURCE: /[\s\S]+/
             template_encoding: TemplateEncoding::Text,
             image: None,
             video: None,
+            decision: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -5153,6 +5154,7 @@ SOURCE: /[\s\S]+/
             transcription: None,
             reasoning_effort: None,
             encode: None,
+            transcription: None,
         };
         let delimiters =
             crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)

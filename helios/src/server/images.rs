@@ -8582,6 +8582,7 @@ pub(crate) mod tests {
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: Some(ImageSettings::Qwen(qwen_image_settings.clone())),
             video: None,
+            decision: None,
         };
         let frontend = Frontend::load_with_settings_unmarked(
             FrontendAssets {

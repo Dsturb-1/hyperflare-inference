@@ -3338,6 +3338,7 @@ mod tests {
             speech: None,
             reasoning_effort: None,
             encode: None,
+            transcription: None,
         };
         let frontend = load_frontend_inner(
             config_obj.as_object().unwrap(),

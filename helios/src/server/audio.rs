@@ -5600,6 +5600,7 @@ mod tests {
                 template_encoding: crate::frontend::TemplateEncoding::Text,
                 image: None,
                 video: None,
+                decision: None,
             },
         )
         .unwrap()
@@ -6542,6 +6543,7 @@ mod tests {
                 template_encoding: crate::frontend::TemplateEncoding::Text,
                 image: None,
                 video: None,
+                decision: None,
             },
         )
         .unwrap()
