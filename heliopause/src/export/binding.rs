@@ -1770,7 +1770,7 @@ fn serving_metadata_with_execution(
             })
         });
         let has_logprobs_output =
-            has_logprobs_contract && execution_has_logprob_ids.unwrap_or(true);
+            has_logprobs_contract && execution_has_logprob_ids.unwrap_or(false);
         helios_core::runtime_core::validate_decision_settings(
             decision.max_slots,
             &decision.slot_token_ids,
@@ -3537,6 +3537,23 @@ mod asset_tests {
         let assets = super::serving_metadata(&mut ok_index, &base_decision_server()).unwrap();
         assert!(assets.contains_key("decision_template"));
         assert!(ok_index.frontend.as_ref().unwrap().decision.is_some());
+
+        // Missing execution metadata (empty ranks or rank.execution == None) must fail closed.
+        assert!(
+            super::serving_metadata(
+                &mut super::super::wire::ModelIndex::default(),
+                &base_decision_server(),
+            )
+            .is_err()
+        );
+        let mut no_exec_index = super::super::wire::ModelIndex {
+            ranks: vec![super::super::wire::BundleIndex {
+                execution: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(super::serving_metadata(&mut no_exec_index, &base_decision_server()).is_err());
 
         // Missing logprob_token_ids buffer in execution fails closed even when OutputKind::Logprobs exists.
         let mut missing_buf_index = index_with_logprob_ids(0);

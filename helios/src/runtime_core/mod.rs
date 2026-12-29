@@ -141,6 +141,9 @@ fn check_decision_settings(
         if u64::from(boundary_id) >= input_vocabulary {
             return Err("decision prefix_boundary_token_id exceeds model input vocabulary");
         }
+        if slot_token_ids.contains(&boundary_id) {
+            return Err("decision prefix_boundary_token_id must not collide with slot_token_ids");
+        }
     }
     if has_image_tokens {
         return Err("decision settings are incompatible with image_tokens contracts");
@@ -217,7 +220,17 @@ mod decision_kani_proofs {
             i += 1;
         }
         let boundary_ok = match prefix_boundary_token_id {
-            Some(id) => u64::from(id) < input_vocabulary,
+            Some(id) => {
+                let mut collides = false;
+                let mut k = 0;
+                while k < slot_count {
+                    if slot_token_ids[k] == id {
+                        collides = true;
+                    }
+                    k += 1;
+                }
+                u64::from(id) < input_vocabulary && !collides
+            }
             None => true,
         };
         let expected = !zero_kv
